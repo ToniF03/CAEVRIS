@@ -1,0 +1,45 @@
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Environments
+.venv/
+venv/
+.env
+
+# ML datasets
+data/raw/*
+data/processed/*
+data/tokenized/*
+
+# Model weights
+*.pt
+*.pth
+*.safetensors
+*.onnx
+
+# Training outputs
+checkpoints/
+runs/
+logs/
+tensorboard/
+wandb/
+
+# Local databases
+*.db
+*.sqlite
+*.sqlite3
+
+# IDE
+.idea/
+.vscode/
+*.swp
+
+# OS
+.DS_Store
+Thumbs.db
