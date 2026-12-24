@@ -8,6 +8,10 @@ from .mel import (
     hz_to_mel,
     mel_to_hz,
 )
+from .acoustic import (
+    AcousticFeatureResult,
+    compute_acoustic_features,
+)
 
 __all__ = [
     "FeatureConfig",
