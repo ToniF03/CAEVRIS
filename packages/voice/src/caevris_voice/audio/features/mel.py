@@ -122,9 +122,6 @@ def create_mel_filterbank(
             np.minimum(rising, falling),
         )
 
-    # Normalize each filter to unit area.
-    widths = np.diff(hz_points)
-
     for index in range(n_mels):
         area = np.sum(filters[index]) * (
             sample_rate / fft_length
