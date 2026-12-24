@@ -144,6 +144,32 @@ class AudioActivityDetector:
             speech_started=speech_started,
             speech_ended=speech_ended,
         )
+        
+        
+    def set_thresholds(
+        self,
+        start_threshold_dbfs: float,
+        stop_threshold_dbfs: float,
+    ) -> None:
+        """Update the speech detection thresholds at runtime.
+
+        Args:
+            start_threshold_dbfs: Threshold required to start speech.
+            stop_threshold_dbfs: Threshold used to detect silence.
+
+        Raises:
+            ValueError: If the thresholds are invalid.
+        """
+        if not (
+            -float("inf") < stop_threshold_dbfs < start_threshold_dbfs <= 0.0
+        ):
+            raise ValueError(
+                "Thresholds must satisfy stop < start <= 0 dBFS."
+            )
+
+        self.start_threshold_dbfs = start_threshold_dbfs
+        self.stop_threshold_dbfs = stop_threshold_dbfs
+
 
     def reset(self) -> None:
         """Reset the detector to its initial idle state."""
