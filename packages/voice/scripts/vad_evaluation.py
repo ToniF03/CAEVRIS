@@ -307,7 +307,7 @@ def write_trace_plot(
             segment_names.append((row["session_time_seconds"], row["segment"]))
             previous_segment = row["segment"]
 
-    for position, (start_time, segment_name) in enumerate(segment_names):
+    for _, (start_time, segment_name) in enumerate(segment_names):
         axis.axvline(start_time, linestyle="--", linewidth=0.7, alpha=0.5)
         axis.text(
             start_time,
