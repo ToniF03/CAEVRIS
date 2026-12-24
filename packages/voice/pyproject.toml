@@ -9,7 +9,8 @@ version = "0.1.0"
 description = "Voice processing components for CAEVRIS"
 requires-python = ">=3.11"
 dependencies = [
-    "numpy>=1.26"
+    "matplotlib>=3.11.2",
+    "numpy>=1.26",
 ]
 
 [project.optional-dependencies]
