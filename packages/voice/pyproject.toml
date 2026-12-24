@@ -1,0 +1,27 @@
+
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "caevris-voice"
+version = "0.1.0"
+description = "Voice processing components for CAEVRIS"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26"
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0"
+]
+audio = [
+    "sounddevice>=0.5"
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/caevris_voice"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
