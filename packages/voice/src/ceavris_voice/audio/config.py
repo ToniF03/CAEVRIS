@@ -21,23 +21,27 @@ class AudioConfig:
 
     @property
     def ring_buffer_samples(self) -> int:
+        """Return the number of samples in the ring buffer."""
         return int(
             self.sample_rate * self.ring_buffer_seconds
         )
 
     @property
     def analysis_window_samples(self) -> int:
+        """Return the number of samples in the analysis window."""
         return int(
             self.sample_rate * self.analysis_window_seconds
         )
 
     @property
     def block_duration_ms(self) -> float:
+        """Return the audio block duration in milliseconds."""
         return (
             self.block_size / self.sample_rate
         ) * 1000
 
     def validate(self) -> None:
+        """Validate that the audio configuration is usable."""
         if self.sample_rate <= 0:
             raise ValueError("Invalid sample rate")
 
