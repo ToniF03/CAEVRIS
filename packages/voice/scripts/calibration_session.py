@@ -90,10 +90,10 @@ def save_wav(
     ).astype("<i2")
 
     with wave.open(str(output_path), "wb") as wav_file:
-        wav_file.setnchannels(1)
-        wav_file.setsampwidth(2)
-        wav_file.setframerate(sample_rate)
-        wav_file.writeframes(pcm.tobytes())
+        wav_file.setnchannels(1)  # pylint: disable=no-member
+        wav_file.setsampwidth(2)  # pylint: disable=no-member
+        wav_file.setframerate(sample_rate)  # pylint: disable=no-member
+        wav_file.writeframes(pcm.tobytes())  # pylint: disable=no-member
 
 
 def record_calibration_session(
