@@ -44,5 +44,6 @@ wandb/
 .DS_Store
 Thumbs.db
 
-# Generated Audios
+# Generated Files
 *.wav
+recordings/**/*.*
