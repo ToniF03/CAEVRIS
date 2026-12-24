@@ -1,6 +1,7 @@
 """Compare the legacy adaptive VAD with the feature-based CAEVRIS VAD."""
 
 import argparse
+import csv
 import json
 import wave
 from pathlib import Path
@@ -109,8 +110,9 @@ def evaluate_feature_based(
     calibration_audio: np.ndarray,
     extractor: FeatureExtractor,
     hop_length_ms: float,
-) -> dict:
-    """Calibrate and evaluate the new frame-level feature-based VAD."""
+    segment_name: str,
+) -> tuple[dict, list[dict]]:
+    """Evaluate feature VAD and return its summary plus frame-level trace rows."""
     calibration_features = compute_acoustic_features(
         extractor.extract(calibration_audio)
     )
@@ -118,13 +120,66 @@ def evaluate_feature_based(
     detector.calibrate(calibration_features)
 
     recording_features = compute_acoustic_features(extractor.extract(audio))
-    results = detector.process(recording_features)
+    diagnostics = detector.process_with_diagnostics(recording_features)
+    results = [
+        ActivityResult(
+            state=item.state,
+            is_speech=item.is_speech,
+            speech_started=item.speech_started,
+            speech_ended=item.speech_ended,
+        )
+        for item in diagnostics
+    ]
     summary = summarize_results(results)
     summary["calibration_noise_floor_dbfs"] = detector.calibration.noise_floor_dbfs
     summary["calibration_noise_zcr_p95"] = detector.calibration.noise_zcr_p95
     summary["start_threshold_dbfs"] = detector.calibration.start_threshold_dbfs
+    summary["stop_threshold_dbfs"] = detector.calibration.stop_threshold_dbfs
     summary["whisper_threshold_dbfs"] = detector.calibration.whisper_threshold_dbfs
-    return summary
+
+    energy_only = sum(item.energy_candidate and not item.whisper_candidate for item in diagnostics)
+    whisper_only = sum(item.whisper_candidate and not item.energy_candidate for item in diagnostics)
+    both = sum(item.energy_candidate and item.whisper_candidate for item in diagnostics)
+    neither = sum(not item.candidate for item in diagnostics)
+    summary["decision_path_counts"] = {
+        "energy_only": int(energy_only),
+        "whisper_only": int(whisper_only),
+        "both": int(both),
+        "neither": int(neither),
+        "energy_triggered": int(energy_only + both),
+        "whisper_triggered": int(whisper_only + both),
+    }
+
+    trace_rows = []
+    for frame_index, item in enumerate(diagnostics):
+        trace_rows.append(
+            {
+                "segment": segment_name,
+                "frame_index": frame_index,
+                "segment_time_seconds": frame_index * hop_length_ms / 1000.0,
+                "rms_dbfs": item.rms_dbfs,
+                "zcr": item.zcr,
+                "energy_candidate": item.energy_candidate,
+                "whisper_candidate": item.whisper_candidate,
+                "candidate": item.candidate,
+                "state": item.state.value,
+                "is_speech": item.is_speech,
+                "speech_started": item.speech_started,
+                "speech_ended": item.speech_ended,
+            }
+        )
+    return summary, trace_rows
+
+
+def write_trace_csv(rows: list[dict], output_path: Path) -> None:
+    """Write frame-level VAD diagnostics to a CSV file."""
+    if not rows:
+        raise ValueError("Cannot write an empty VAD trace.")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with output_path.open("w", encoding="utf-8", newline="") as file:
+        writer = csv.DictWriter(file, fieldnames=list(rows[0].keys()))
+        writer.writeheader()
+        writer.writerows(rows)
 
 
 def main() -> None:
@@ -143,6 +198,12 @@ def main() -> None:
         type=Path,
         default=Path("recordings/calibration/vad_comparison.json"),
         help="Path of the JSON comparison report.",
+    )
+    parser.add_argument(
+        "--trace-output",
+        type=Path,
+        default=Path("recordings/calibration/vad_feature_trace.csv"),
+        help="Path of the frame-level feature VAD CSV trace.",
     )
     args = parser.parse_args()
 
@@ -174,11 +235,20 @@ def main() -> None:
         "results": {},
     }
 
+    all_trace_rows: list[dict] = []
     for label, path in recordings.items():
         if not path.is_file():
             raise SystemExit(f"Missing recording for '{label}': {path}")
 
         audio = load_pcm16_mono(path, sample_rate)
+        feature_summary, trace_rows = evaluate_feature_based(
+            audio,
+            calibration_audio,
+            extractor,
+            hop_length_ms,
+            label,
+        )
+        all_trace_rows.extend(trace_rows)
         report["results"][label] = {
             "legacy_adaptive_vad": evaluate_legacy(
                 audio,
@@ -186,19 +256,17 @@ def main() -> None:
                 sample_rate,
                 block_size,
             ),
-            "feature_based_vad": evaluate_feature_based(
-                audio,
-                calibration_audio,
-                extractor,
-                hop_length_ms,
-            ),
+            "feature_based_vad": feature_summary,
         }
 
+    write_trace_csv(all_trace_rows, args.trace_output)
+    report["feature_trace_csv"] = str(args.trace_output)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with args.output.open("w", encoding="utf-8") as file:
         json.dump(report, file, indent=2, ensure_ascii=False, allow_nan=False)
 
     print(f"Comparison report saved to: {args.output}")
+    print(f"Feature trace saved to: {args.trace_output}")
     for label, values in report["results"].items():
         print(f"\n{label.upper()}")
         for detector_name, metrics in values.items():

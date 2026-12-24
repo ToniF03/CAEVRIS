@@ -20,6 +20,21 @@ class FeatureVADCalibration:
     whisper_threshold_dbfs: float
 
 
+@dataclass(frozen=True, slots=True)
+class FeatureVADFrameDiagnostic:
+    """Capture the feature decisions and state transition for one audio frame."""
+
+    rms_dbfs: float
+    zcr: float
+    energy_candidate: bool
+    whisper_candidate: bool
+    candidate: bool
+    state: ActivityState
+    is_speech: bool
+    speech_started: bool
+    speech_ended: bool
+
+
 class FeatureBasedActivityDetector:
     """Detect speech using calibrated energy and a high-ZCR whisper path.
 
@@ -166,7 +181,10 @@ class FeatureBasedActivityDetector:
         return arrays
 
     def process(self, features: AcousticFeatureResult) -> list[ActivityResult]:
-        """Process a sequence of feature frames and return one result per frame.
+        """Process feature frames and return one activity result per frame.
+
+        This compatibility method delegates to :meth:`process_with_diagnostics`
+        and discards the diagnostic metadata.
 
         Args:
             features: Acoustic features for consecutive audio frames.
@@ -178,24 +196,67 @@ class FeatureBasedActivityDetector:
             RuntimeError: If calibration has not been performed.
             ValueError: If feature arrays are invalid.
         """
+        diagnostics = self.process_with_diagnostics(features)
+        return [
+            ActivityResult(
+                state=item.state,
+                is_speech=item.is_speech,
+                speech_started=item.speech_started,
+                speech_ended=item.speech_ended,
+            )
+            for item in diagnostics
+        ]
+
+    def process_with_diagnostics(
+        self, features: AcousticFeatureResult
+    ) -> list[FeatureVADFrameDiagnostic]:
+        """Process feature frames and retain the decision path for each frame.
+
+        The energy and whisper rules are evaluated independently. This makes
+        overlapping triggers visible instead of attributing every accepted
+        frame to only one rule.
+
+        Args:
+            features: Acoustic features for consecutive audio frames.
+
+        Returns:
+            One diagnostic record for every input frame.
+
+        Raises:
+            RuntimeError: If calibration has not been performed.
+            ValueError: If feature arrays are invalid.
+        """
         if self.calibration is None:
             raise RuntimeError("Call calibrate() with a noise-only recording first.")
 
         rms, zcr, _centroid, _flatness, _flux = self._validate_features(features)
-        results: list[ActivityResult] = []
+        diagnostics: list[FeatureVADFrameDiagnostic] = []
         calibration = self.calibration
 
         for frame_rms, frame_zcr in zip(rms, zcr, strict=True):
             level_dbfs = 20.0 * np.log10(max(float(frame_rms), 1e-12))
-            ordinary_candidate = level_dbfs >= calibration.start_threshold_dbfs
-            whisper_candidate = (
+            energy_candidate = bool(level_dbfs >= calibration.start_threshold_dbfs)
+            whisper_candidate = bool(
                 level_dbfs >= calibration.whisper_threshold_dbfs
                 and frame_zcr >= calibration.noise_zcr_p95 + self.zcr_margin
             )
-            candidate = bool(ordinary_candidate or whisper_candidate)
-            results.append(self._advance_state(candidate))
+            candidate = energy_candidate or whisper_candidate
+            result = self._advance_state(candidate)
+            diagnostics.append(
+                FeatureVADFrameDiagnostic(
+                    rms_dbfs=float(level_dbfs),
+                    zcr=float(frame_zcr),
+                    energy_candidate=energy_candidate,
+                    whisper_candidate=whisper_candidate,
+                    candidate=bool(candidate),
+                    state=result.state,
+                    is_speech=result.is_speech,
+                    speech_started=result.speech_started,
+                    speech_ended=result.speech_ended,
+                )
+            )
 
-        return results
+        return diagnostics
 
     def _advance_state(self, candidate: bool) -> ActivityResult:
         """Advance temporal hysteresis for one feature frame."""
