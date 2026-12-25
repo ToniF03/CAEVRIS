@@ -13,6 +13,11 @@ from pathlib import PurePosixPath, PureWindowsPath
 import re
 from typing import Any
 
+from caevris_voice.wakenet.dataset.provenance import (
+    OriginType,
+    SampleProvenance,
+)
+
 
 class SampleLabel(str, Enum):
     """The binary classification labels used by WakeNet."""
@@ -22,7 +27,7 @@ class SampleLabel(str, Enum):
 
 
 class SourceType(str, Enum):
-    """The origin of an audio recording."""
+    """The broad origin category of an audio recording."""
 
     RECORDED = "recorded"
     PUBLIC_DOMAIN = "public_domain"
@@ -49,7 +54,7 @@ class SpeakerMetadata:
 
     def __post_init__(self) -> None:
         """Validate speaker identity and consent metadata."""
-        if not self.speaker_id.strip():
+        if not isinstance(self.speaker_id, str) or not self.speaker_id.strip():
             raise ValueError("speaker_id must not be empty")
         if not isinstance(self.consent_confirmed, bool):
             raise TypeError("consent_confirmed must be a bool")
@@ -80,12 +85,21 @@ class RecordingMetadata:
 
     def __post_init__(self) -> None:
         """Validate recording metadata and the required audio format."""
-        for field_name in ("session_id", "environment", "microphone", "speaking_style"):
+        for field_name in (
+            "session_id",
+            "environment",
+            "microphone",
+            "speaking_style",
+        ):
             value = getattr(self, field_name)
             if not isinstance(value, str) or not value.strip():
                 raise ValueError(f"{field_name} must be a non-empty string")
 
-        if isinstance(self.duration_seconds, bool) or not math.isfinite(self.duration_seconds):
+        if (
+            isinstance(self.duration_seconds, bool)
+            or not isinstance(self.duration_seconds, (int, float))
+            or not math.isfinite(self.duration_seconds)
+        ):
             raise ValueError("duration_seconds must be a finite positive number")
         if self.duration_seconds <= 0:
             raise ValueError("duration_seconds must be greater than zero")
@@ -104,14 +118,22 @@ class RecordingMetadata:
             raise TypeError("source_type must be a SourceType value")
 
         if self.distance_m is not None:
-            if isinstance(self.distance_m, bool) or not math.isfinite(self.distance_m):
+            if (
+                isinstance(self.distance_m, bool)
+                or not isinstance(self.distance_m, (int, float))
+                or not math.isfinite(self.distance_m)
+            ):
                 raise ValueError("distance_m must be a finite positive number")
             if self.distance_m <= 0:
                 raise ValueError("distance_m must be greater than zero")
 
         if self.checksum_sha256 is not None:
-            if not re.fullmatch(r"[0-9a-fA-F]{64}", self.checksum_sha256):
-                raise ValueError("checksum_sha256 must contain exactly 64 hexadecimal characters")
+            if not isinstance(self.checksum_sha256, str) or not re.fullmatch(
+                r"[0-9a-fA-F]{64}", self.checksum_sha256
+            ):
+                raise ValueError(
+                    "checksum_sha256 must contain exactly 64 hexadecimal characters"
+                )
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-compatible dictionary representation."""
@@ -122,7 +144,7 @@ class RecordingMetadata:
 
 @dataclass(frozen=True, slots=True)
 class WakeWordSample:
-    """Represent one labeled audio file in the WakeNet dataset."""
+    """Represent one labeled audio file and its complete source provenance."""
 
     sample_id: str
     relative_path: str
@@ -130,13 +152,14 @@ class WakeWordSample:
     recording: RecordingMetadata
     speaker_id: str | None = None
     split: DatasetSplit | None = None
+    provenance: SampleProvenance | None = None
 
     def __post_init__(self) -> None:
-        """Validate sample identity, path, labels, and split assignment."""
-        if not self.sample_id.strip():
+        """Validate sample identity, path, labels, split, and provenance."""
+        if not isinstance(self.sample_id, str) or not self.sample_id.strip():
             raise ValueError("sample_id must not be empty")
 
-        if not self.relative_path.strip():
+        if not isinstance(self.relative_path, str) or not self.relative_path.strip():
             raise ValueError("relative_path must not be empty")
 
         posix_path = PurePosixPath(self.relative_path)
@@ -148,16 +171,23 @@ class WakeWordSample:
             or ".." in posix_path.parts
             or ".." in windows_path.parts
         ):
-            raise ValueError("relative_path must be a safe path relative to the dataset root")
+            raise ValueError(
+                "relative_path must be a safe path relative to the dataset root"
+            )
 
         if not isinstance(self.label, SampleLabel):
             raise TypeError("label must be a SampleLabel value")
         if not isinstance(self.recording, RecordingMetadata):
             raise TypeError("recording must be a RecordingMetadata instance")
-        if self.speaker_id is not None and not self.speaker_id.strip():
-            raise ValueError("speaker_id must be non-empty when provided")
+        if self.speaker_id is not None:
+            if not isinstance(self.speaker_id, str) or not self.speaker_id.strip():
+                raise ValueError("speaker_id must be non-empty when provided")
         if self.split is not None and not isinstance(self.split, DatasetSplit):
             raise TypeError("split must be a DatasetSplit value or None")
+        if self.provenance is not None and not isinstance(
+            self.provenance, SampleProvenance
+        ):
+            raise TypeError("provenance must be a SampleProvenance value or None")
 
         if (
             self.label is SampleLabel.WAKE_WORD
@@ -165,6 +195,31 @@ class WakeWordSample:
             and self.speaker_id is None
         ):
             raise ValueError("Recorded wake-word samples require a speaker_id")
+
+        if self.provenance is not None:
+            self._validate_provenance_source_type()
+
+    def _validate_provenance_source_type(self) -> None:
+        """Ensure detailed provenance agrees with the broad recording source."""
+        assert self.provenance is not None
+
+        allowed_origins = {
+            SourceType.RECORDED: {
+                OriginType.RECORDED,
+                OriginType.ENVIRONMENTAL_RECORDING,
+            },
+            SourceType.SYNTHETIC: {
+                OriginType.TTS,
+                OriginType.AUGMENTED,
+            },
+            SourceType.PUBLIC_DOMAIN: {OriginType.PUBLIC_DATASET},
+            SourceType.LICENSED: {OriginType.PUBLIC_DATASET},
+        }
+
+        if self.provenance.origin_type not in allowed_origins[self.recording.source_type]:
+            raise ValueError(
+                "provenance origin_type is incompatible with recording.source_type"
+            )
 
     def to_dict(self) -> dict[str, Any]:
         """Return a nested JSON-compatible dictionary representation."""
@@ -175,4 +230,7 @@ class WakeWordSample:
             "speaker_id": self.speaker_id,
             "split": self.split.value if self.split is not None else None,
             "recording": self.recording.to_dict(),
+            "provenance": (
+                self.provenance.to_dict() if self.provenance is not None else None
+            ),
         }
