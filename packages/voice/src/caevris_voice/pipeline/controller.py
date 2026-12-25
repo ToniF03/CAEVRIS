@@ -46,6 +46,7 @@ class PipelineController:
         detector: FeatureBasedActivityDetector | None = None,
         stream_factory: Callable[[AudioConfig, AudioDevice], AudioStream] = _create_audio_stream,
         on_event: EventCallback | None = None,
+        on_frame_diagnostic: Callable[[object], None] | None = None,
     ) -> None:
         """Create the controller and validate compatible audio settings."""
         audio_config.validate()
@@ -70,6 +71,7 @@ class PipelineController:
         )
         self._stream_factory = stream_factory
         self._on_event = on_event
+        self._on_frame_diagnostic = on_frame_diagnostic
         self._stream: AudioStream | None = None
         self._state = PipelineState.STOPPED
         self._state_lock = Lock()
@@ -223,10 +225,21 @@ class PipelineController:
         for index, diagnostic in enumerate(diagnostics):
             frame = np.asarray(frames[index], dtype=np.float32)
             frame_start = self._processed_samples + index * hop_length
+            self._emit_frame_diagnostic(diagnostic)
             self._handle_frame(frame, frame_start, diagnostic)
         consumed_samples = consumed * hop_length
         self._processed_samples += consumed_samples
         self._pending = self._pending[consumed_samples:]
+
+    def _emit_frame_diagnostic(self, diagnostic: object) -> None:
+        """Deliver one frame-level VAD diagnostic to the optional observer."""
+        if self._on_frame_diagnostic is None:
+            return
+        try:
+            self._on_frame_diagnostic(diagnostic)
+        except Exception:
+            # Diagnostic consumers must not interrupt audio processing.
+            return
 
     def _handle_frame(self, frame: NDArray[np.float32], frame_start: int, diagnostic: object) -> None:
         """Update rolling pre-roll and emit completed speech segments."""

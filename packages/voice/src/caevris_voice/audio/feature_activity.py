@@ -32,6 +32,9 @@ class FeatureVADFrameDiagnostic:
 
     rms_dbfs: float
     zcr: float
+    spectral_centroid_hz: float
+    spectral_flatness: float
+    spectral_flux: float
     energy_candidate: bool
     whisper_candidate: bool
     candidate: bool
@@ -232,11 +235,13 @@ class FeatureBasedActivityDetector:
         if self.calibration is None:
             raise RuntimeError("Call calibrate() with a noise-only recording first.")
 
-        rms, zcr, _centroid, _flatness, _flux = self._validate_features(features)
+        rms, zcr, centroid, flatness, flux = self._validate_features(features)
         diagnostics: list[FeatureVADFrameDiagnostic] = []
         calibration = self.calibration
 
-        for frame_rms, frame_zcr in zip(rms, zcr, strict=True):
+        for frame_rms, frame_zcr, frame_centroid, frame_flatness, frame_flux in zip(
+            rms, zcr, centroid, flatness, flux, strict=True
+        ):
             level_dbfs = 20.0 * np.log10(max(float(frame_rms), 1e-12))
             energy_candidate = bool(level_dbfs >= calibration.start_threshold_dbfs)
             whisper_candidate = bool(
@@ -251,6 +256,9 @@ class FeatureBasedActivityDetector:
                 FeatureVADFrameDiagnostic(
                     rms_dbfs=float(level_dbfs),
                     zcr=float(frame_zcr),
+                    spectral_centroid_hz=float(frame_centroid),
+                    spectral_flatness=float(frame_flatness),
+                    spectral_flux=float(frame_flux),
                     energy_candidate=energy_candidate,
                     whisper_candidate=whisper_candidate,
                     candidate=candidate,
