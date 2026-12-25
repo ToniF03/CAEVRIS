@@ -113,6 +113,19 @@ class PipelineController:
         """Return whether the worker thread is active."""
         return self._worker is not None and self._worker.is_alive()
 
+    @property
+    def captured_samples(self) -> int:
+        """Return the absolute number of microphone samples captured so far."""
+        stream = self._stream
+        if stream is None:
+            return self._processed_samples
+        return int(stream.buffer.total_written)
+
+    @property
+    def processed_samples(self) -> int:
+        """Return the absolute sample cursor consumed by the feature pipeline."""
+        return int(self._processed_samples)
+
     def start(self) -> None:
         """Start microphone capture and the processing worker."""
         if self.state is not PipelineState.STOPPED:
@@ -128,6 +141,7 @@ class PipelineController:
         self._stream = self._stream_factory(self.audio_config, self.input_device)
         self._stream.start()
         self._cursor = self._stream.buffer.total_written
+        self._processed_samples = self._cursor
         self._set_state(PipelineState.CALIBRATING)
         self._worker = Thread(
             target=self._run,
@@ -183,7 +197,12 @@ class PipelineController:
                     self._pending = np.empty(0, dtype=np.float32)
                     self._pre_roll.clear()
                     self._segment_frames.clear()
+                    # Resume all sample positions from the absolute ring-buffer cursor.
+                    self._processed_samples = chunk_start
+                    self._calibration_audio = np.empty(0, dtype=np.float32)
+                    self._calibrated = False
                     self.detector.reset()
+                    self._set_state(PipelineState.CALIBRATING)
                 if new_samples.size:
                     self._pending = np.concatenate((self._pending, new_samples))
                     self._process_pending()
@@ -218,6 +237,9 @@ class PipelineController:
                 self.extractor.extract(self._calibration_audio)
             )
             calibration = self.detector.calibrate(calibration_features)
+            # Calibration audio is present in the WAV. Advance the absolute
+            # cursor so the first diagnostic frame aligns with that WAV.
+            self._processed_samples += required
             self._calibrated = True
             self._set_state(PipelineState.IDLE)
             self._emit(PipelineEventType.CALIBRATION_COMPLETED, calibration)
@@ -261,9 +283,10 @@ class PipelineController:
             return
         try:
             self._on_audio_chunk(samples.copy(), sample_start)
-        except Exception:
-            # Recording failures must not terminate the VAD processing worker.
-            return
+        except Exception as exc:
+            # Keep VAD alive, but make recording failures visible to the caller.
+            self._error = self._error or exc
+            self._emit(PipelineEventType.ERROR, {"audio_callback_error": repr(exc)})
 
     def _handle_frame(self, frame: NDArray[np.float32], frame_start: int, diagnostic: object) -> None:
         """Update rolling pre-roll and emit completed speech segments."""
