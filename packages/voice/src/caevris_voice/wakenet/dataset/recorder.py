@@ -13,6 +13,7 @@ from typing import Any
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
+from caevris_voice.wakenet.dataset.provenance import OriginType, SampleProvenance
 from caevris_voice.wakenet.dataset.schema import (
     DatasetSplit,
     RecordingMetadata,
@@ -82,8 +83,14 @@ class WakeNetDatasetRecorder:
         speaker: SpeakerMetadata | None = None,
         split: DatasetSplit | None = None,
         sample_id: str | None = None,
+        provenance: SampleProvenance | None = None,
     ) -> WakeWordSample:
-        """Validate, save, and describe one recording as a WakeNet sample."""
+        """Validate and persist one recording with source lineage metadata.
+
+        When provenance is omitted, create it from the recording session and
+        speaker. All recordings from one speaker share a leakage group so
+        that later dataset splitting can keep that speaker in one partition.
+        """
         signal = self._validate_audio(audio)
         if recording.sample_rate != 16_000 or recording.channels != 1:
             raise ValueError("Recording metadata must describe 16 kHz mono audio")
@@ -93,8 +100,12 @@ class WakeNetDatasetRecorder:
             raise ValueError("Recording duration does not match the audio sample count")
         if recording.source_type is not SourceType.RECORDED:
             raise ValueError("Microphone recorder only accepts source_type=RECORDED")
+        if not isinstance(label, SampleLabel):
+            raise TypeError("label must be a SampleLabel value")
         if speaker is not None and not isinstance(speaker, SpeakerMetadata):
             raise TypeError("speaker must be SpeakerMetadata or None")
+        if provenance is not None and not isinstance(provenance, SampleProvenance):
+            raise TypeError("provenance must be SampleProvenance or None")
         if label is SampleLabel.WAKE_WORD and speaker is None:
             raise ValueError("Positive wake-word recordings require speaker consent metadata")
 
@@ -128,6 +139,23 @@ class WakeNetDatasetRecorder:
             distance_m=recording.distance_m,
             checksum_sha256=checksum,
         )
+        if provenance is None:
+            origin_type = (
+                OriginType.ENVIRONMENTAL_RECORDING
+                if speaker_id is None and label is SampleLabel.NOT_WAKE_WORD
+                else OriginType.RECORDED
+            )
+            leakage_group_id = (
+                f"speaker:{speaker_id}"
+                if speaker_id is not None
+                else f"session:{recording.session_id}"
+            )
+            provenance = SampleProvenance(
+                origin_type=origin_type,
+                source_id=f"{recording.session_id}:{identifier}",
+                leakage_group_id=leakage_group_id,
+            )
+
         sample = WakeWordSample(
             sample_id=identifier,
             relative_path=relative_path.as_posix(),
@@ -135,6 +163,7 @@ class WakeNetDatasetRecorder:
             recording=stored_recording,
             speaker_id=speaker_id,
             split=split,
+            provenance=provenance,
         )
 
         self._write_json(
@@ -151,7 +180,7 @@ class WakeNetDatasetRecorder:
     @staticmethod
     def _validate_path_component(value: str, field_name: str) -> None:
         """Reject identifiers that could escape or alter the dataset directory."""
-        if value in {".", ".."} or any(char in value for char in ("/", "\\\\", ":")):
+        if value in {".", ".."} or any(char in value for char in ("/", "\\", ":")):
             raise ValueError(f"{field_name} must be a single safe path component")
 
     @staticmethod
@@ -189,10 +218,10 @@ class WakeNetDatasetRecorder:
         temporary_path = path.with_suffix(".wav.tmp")
         try:
             with wave.open(str(temporary_path), "wb") as wav_file:
-                wav_file.setnchannels(1)
-                wav_file.setsampwidth(2)
-                wav_file.setframerate(sample_rate)
-                wav_file.writeframes(pcm16.tobytes())
+                wav_file.setnchannels(1)  # pylint: disable=no-member
+                wav_file.setsampwidth(2)  # pylint: disable=no-member
+                wav_file.setframerate(sample_rate)  # pylint: disable=no-member
+                wav_file.writeframes(pcm16.tobytes())  # pylint: disable=no-member
             temporary_path.replace(path)
         finally:
             temporary_path.unlink(missing_ok=True)
