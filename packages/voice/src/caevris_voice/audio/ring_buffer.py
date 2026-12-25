@@ -21,6 +21,7 @@ class AudioRingBuffer:
 
         self._write_position = 0
         self._size = 0
+        self._total_written = 0
 
         self._lock = threading.Lock()
 
@@ -29,6 +30,41 @@ class AudioRingBuffer:
         """Return the number of samples currently in the buffer."""
         with self._lock:
             return self._size
+
+    @property
+    def total_written(self) -> int:
+        """Return the lifetime number of samples appended to this buffer."""
+        with self._lock:
+            return self._total_written
+
+    def read_since(self, cursor: int) -> tuple[np.ndarray, int, int]:
+        """Read samples written at or after an absolute cursor.
+
+        Returns the available samples, the next absolute cursor, and the
+        number of samples lost because the reader fell behind the capacity.
+        """
+        if isinstance(cursor, bool) or not isinstance(cursor, int) or cursor < 0:
+            raise ValueError("cursor must be a non-negative integer")
+
+        with self._lock:
+            end_cursor = self._total_written
+            oldest_cursor = end_cursor - self._size
+            effective_cursor = max(cursor, oldest_cursor)
+            dropped = max(0, oldest_cursor - cursor)
+            count = max(0, end_cursor - effective_cursor)
+            if count == 0:
+                return np.empty(0, dtype=np.float32), end_cursor, dropped
+
+            start = (self._write_position - count) % self.capacity
+            physical_end = start + count
+            if physical_end <= self.capacity:
+                samples = self._buffer[start:physical_end].copy()
+            else:
+                samples = np.concatenate((
+                    self._buffer[start:],
+                    self._buffer[:physical_end % self.capacity],
+                ))
+            return samples.astype(np.float32, copy=False), end_cursor, dropped
 
     def clear(self) -> None:
         """Remove all samples currently stored in the buffer."""
@@ -47,6 +83,7 @@ class AudioRingBuffer:
 
         if samples.size == 0:
             return
+        input_sample_count = samples.size
 
         # Keep only the newest samples if the chunk
         # itself exceeds the buffer capacity.
@@ -79,6 +116,7 @@ class AudioRingBuffer:
                 self.capacity,
                 self._size + samples.size
             )
+            self._total_written += input_sample_count
 
     def read_latest(
         self,
