@@ -54,11 +54,12 @@ class TTSOutput:
 
     audio: NDArray[np.generic]
     sample_rate: int
+    synthesis_text: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class TTSResult:
-    """Hold validated audio and the provider metadata needed for provenance."""
+    """Hold validated audio and complete synthesis metadata."""
 
     audio: NDArray[np.float32]
     sample_rate: int
@@ -68,6 +69,7 @@ class TTSResult:
     voice_id: str
     language: str
     text: str
+    synthesis_text: str
 
 
 @runtime_checkable
@@ -109,8 +111,8 @@ class TTSService:
         """Run synthesis and return validated float32 mono audio.
 
         Providers must return audio at the exact requested sample rate. Resampling
-        is deliberately kept outside this interface so that it can be implemented
-        once, explicitly, and tested independently rather than varying by provider.
+        is deliberately kept outside this interface so it can be implemented once
+        and tested independently rather than varying by provider.
         """
         self._validate_provider_metadata(provider)
 
@@ -144,6 +146,10 @@ class TTSService:
         validated_audio = np.array(audio_float32, dtype=np.float32, copy=True)
         validated_audio.setflags(write=False)
 
+        synthesis_text = output.synthesis_text or request.text
+        if not isinstance(synthesis_text, str) or not synthesis_text.strip():
+            raise TTSValidationError("synthesis_text must be a non-empty string")
+
         return TTSResult(
             audio=validated_audio,
             sample_rate=output.sample_rate,
@@ -153,6 +159,7 @@ class TTSService:
             voice_id=request.voice_id,
             language=request.language,
             text=request.text,
+            synthesis_text=synthesis_text,
         )
 
     @staticmethod
