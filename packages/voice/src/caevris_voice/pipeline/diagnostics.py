@@ -1,13 +1,12 @@
 """Utilities for recording frame-level VAD diagnostics as JSON Lines."""
 
 from dataclasses import asdict, is_dataclass
+from enum import Enum
 import json
 from pathlib import Path
+from threading import Lock
+from time import perf_counter
 from typing import TextIO
-import wave
-
-import numpy as np
-from numpy.typing import NDArray
 
 
 class VADDiagnosticsWriter:
@@ -19,24 +18,90 @@ class VADDiagnosticsWriter:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._file: TextIO = self.path.open("w", encoding="utf-8", newline="\n")
         self._frame_index = 0
+        self._phase = "unlabeled"
+        self._started_at = perf_counter()
+        self._lock = Lock()
 
-    def write(self, diagnostic: object) -> None:
-        """Serialize one dataclass diagnostic and add a monotonic frame index."""
+    @property
+    def phase(self) -> str:
+        """Return the currently active diagnostic phase label."""
+        with self._lock:
+            return self._phase
+
+    def set_phase(self, phase: str) -> None:
+        """Write a phase marker and label subsequent frame records."""
+        if not isinstance(phase, str) or not phase.strip():
+            raise ValueError("phase must be a non-empty string")
+        with self._lock:
+            if self._file.closed:
+                raise RuntimeError("diagnostics writer is closed")
+            self._phase = phase.strip()
+            marker = {
+                "record_type": "phase_marker",
+                "phase": self._phase,
+                "frame_index": self._frame_index,
+                "elapsed_seconds": perf_counter() - self._started_at,
+            }
+            self._file.write(json.dumps(marker, ensure_ascii=False, allow_nan=False) + "\n")
+            self._file.flush()
+
+    def write_event(self, event_type: str, payload: object | None = None) -> None:
+        """Write a pipeline event such as calibration or buffer overrun."""
+        if not isinstance(event_type, str) or not event_type:
+            raise ValueError("event_type must be a non-empty string")
+        if is_dataclass(payload):
+            payload = asdict(payload)
+
+        def serialize(value: object) -> object:
+            """Convert enums and otherwise unsupported event values to JSON."""
+            if isinstance(value, Enum):
+                return value.value
+            if isinstance(value, Exception):
+                return repr(value)
+            return repr(value)
+
+        with self._lock:
+            if self._file.closed:
+                raise RuntimeError("diagnostics writer is closed")
+            record = {
+                "record_type": "pipeline_event",
+                "event_type": event_type,
+                "payload": payload,
+                "phase": self._phase,
+                "frame_index": self._frame_index,
+                "elapsed_seconds": perf_counter() - self._started_at,
+            }
+            self._file.write(
+                json.dumps(record, ensure_ascii=False, allow_nan=False, default=serialize) + "\n"
+            )
+            self._file.flush()
+
+    def write(self, diagnostic: object, sample_index: int | None = None) -> None:
+        """Serialize one dataclass diagnostic with phase and audio position."""
         if not is_dataclass(diagnostic):
             raise TypeError("diagnostic must be a dataclass instance")
         record = asdict(diagnostic)
         state = record.get("state")
         if hasattr(state, "value"):
             record["state"] = state.value
-        record["frame_index"] = self._frame_index
-        self._file.write(json.dumps(record, ensure_ascii=False, allow_nan=False) + "\n")
-        self._frame_index += 1
+        with self._lock:
+            if self._file.closed:
+                raise RuntimeError("diagnostics writer is closed")
+            record["record_type"] = "frame"
+            record["frame_index"] = self._frame_index
+            record["phase"] = self._phase
+            record["elapsed_seconds"] = perf_counter() - self._started_at
+            if sample_index is not None:
+                record["sample_index"] = int(sample_index)
+            self._file.write(json.dumps(record, ensure_ascii=False, allow_nan=False) + "\n")
+            self._frame_index += 1
 
     def close(self) -> None:
         """Flush and close the diagnostics file safely."""
-        if not self._file.closed:
-            self._file.flush()
-            self._file.close()
+        with self._lock:
+            if not self._file.closed:
+                self._file.flush()
+                self._file.close()
 
     def __enter__(self) -> "VADDiagnosticsWriter":
         """Return this writer for use as a context manager."""
@@ -44,49 +109,4 @@ class VADDiagnosticsWriter:
 
     def __exit__(self, exc_type, exc_value, traceback) -> None:
         """Close the diagnostics file when leaving its context."""
-        self.close()
-
-
-class WavAudioRecorder:
-    """Record mono float32 microphone chunks as a PCM16 WAV file."""
-
-    def __init__(self, path: str | Path, sample_rate: int) -> None:
-        """Create a mono PCM16 WAV recorder at the supplied sample rate."""
-        if sample_rate <= 0:
-            raise ValueError("sample_rate must be positive")
-        self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.sample_rate = sample_rate
-        self._wave = wave.open(str(self.path), "wb")
-        self._wave.setnchannels(1)
-        self._wave.setsampwidth(2)
-        self._wave.setframerate(sample_rate)
-        self._closed = False
-        self.samples_written = 0
-
-    def write(self, samples: NDArray[np.float32], start_sample: int) -> None:
-        """Append one finite mono float32 chunk to the WAV recording."""
-        if self._closed:
-            raise RuntimeError("Recorder is closed")
-        audio = np.asarray(samples, dtype=np.float32)
-        if audio.ndim != 1:
-            raise ValueError("Audio chunks must be one-dimensional mono arrays")
-        if not np.all(np.isfinite(audio)):
-            raise ValueError("Audio chunks must contain only finite samples")
-        pcm = np.rint(np.clip(audio, -1.0, 1.0) * 32767.0).astype("<i2")
-        self._wave.writeframesraw(pcm.tobytes())
-        self.samples_written += int(audio.size)
-
-    def close(self) -> None:
-        """Finalize the WAV header and close the output file."""
-        if not self._closed:
-            self._wave.close()
-            self._closed = True
-
-    def __enter__(self) -> "WavAudioRecorder":
-        """Return this recorder for use as a context manager."""
-        return self
-
-    def __exit__(self, exc_type, exc_value, traceback) -> None:
-        """Finalize the WAV file when leaving its context."""
         self.close()

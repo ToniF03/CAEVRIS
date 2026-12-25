@@ -85,12 +85,6 @@ class FeatureBasedActivityDetector:
             stop_margin_db: Lower energy margin used to keep speech active.
             whisper_margin_db: Energy margin used by the high-ZCR onset path.
             zcr_margin: Required increase above calibrated noise ZCR.
-            whisper_min_centroid_hz: Lower spectral-centroid bound for whisper
-                candidates, used to reject implausible low-frequency noise.
-            whisper_max_centroid_hz: Upper spectral-centroid bound for whisper
-                candidates, used to reject narrow high-frequency artifacts.
-            whisper_max_flatness: Maximum spectral flatness for whisper
-                candidates; values near one are noise-like.
             min_speech_duration: Consecutive onset duration needed to confirm
                 speech.
             min_silence_duration: Release duration needed to end speech.
@@ -121,7 +115,7 @@ class FeatureBasedActivityDetector:
         if whisper_min_centroid_hz < 0 or whisper_max_centroid_hz <= whisper_min_centroid_hz:
             raise ValueError("Whisper centroid bounds must be non-negative and increasing.")
         if not 0.0 <= whisper_max_flatness <= 1.0:
-            raise ValueError("Whisper maximum spectral flatness must be between 0 and 1.")
+            raise ValueError("Whisper maximum spectral flatness must be between zero and one.")
 
         self.hop_length_seconds = hop_length_ms / 1000.0
         self.start_margin_db = start_margin_db
@@ -266,8 +260,7 @@ class FeatureBasedActivityDetector:
             whisper_candidate = bool(
                 level_dbfs >= calibration.whisper_threshold_dbfs
                 and frame_zcr >= calibration.noise_zcr_p95 + self.zcr_margin
-                and self.whisper_min_centroid_hz <= frame_centroid
-                <= self.whisper_max_centroid_hz
+                and self.whisper_min_centroid_hz <= frame_centroid <= self.whisper_max_centroid_hz
                 and frame_flatness <= self.whisper_max_flatness
             )
             candidate = bool(energy_candidate or whisper_candidate)

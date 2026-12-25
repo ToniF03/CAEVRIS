@@ -21,7 +21,6 @@ from caevris_voice.pipeline.events import PipelineEvent, PipelineEventType, Spee
 from caevris_voice.pipeline.state import PipelineState
 
 EventCallback = Callable[[PipelineEvent], None]
-AudioChunkCallback = Callable[[NDArray[np.float32], int], None]
 
 
 def _create_audio_stream(config: AudioConfig, device: AudioDevice):
@@ -47,8 +46,8 @@ class PipelineController:
         detector: FeatureBasedActivityDetector | None = None,
         stream_factory: Callable[[AudioConfig, AudioDevice], AudioStream] = _create_audio_stream,
         on_event: EventCallback | None = None,
-        on_frame_diagnostic: Callable[[object], None] | None = None,
-        on_audio_chunk: AudioChunkCallback | None = None,
+        on_frame_diagnostic: Callable[[object, int], None] | None = None,
+        on_audio_chunk: Callable[[NDArray[np.float32], int], None] | None = None,
     ) -> None:
         """Create the controller and validate compatible audio settings."""
         audio_config.validate()
@@ -174,8 +173,11 @@ class PipelineController:
         try:
             while not self._stop_event.is_set():
                 assert self._stream is not None
-                chunk_start_sample = self._cursor
-                new_samples, self._cursor, dropped = self._stream.buffer.read_since(self._cursor)
+                new_samples, next_cursor, dropped = self._stream.buffer.read_since(self._cursor)
+                chunk_start = next_cursor - int(new_samples.size)
+                self._cursor = next_cursor
+                if new_samples.size:
+                    self._emit_audio_chunk(new_samples, chunk_start)
                 if dropped:
                     self._emit(PipelineEventType.BUFFER_OVERRUN, {"dropped_samples": dropped})
                     self._pending = np.empty(0, dtype=np.float32)
@@ -183,7 +185,6 @@ class PipelineController:
                     self._segment_frames.clear()
                     self.detector.reset()
                 if new_samples.size:
-                    self._emit_audio_chunk(new_samples, chunk_start_sample)
                     self._pending = np.concatenate((self._pending, new_samples))
                     self._process_pending()
                 else:
@@ -230,32 +231,38 @@ class PipelineController:
         for index, diagnostic in enumerate(diagnostics):
             frame = np.asarray(frames[index], dtype=np.float32)
             frame_start = self._processed_samples + index * hop_length
-            self._emit_frame_diagnostic(diagnostic)
+            self._emit_frame_diagnostic(diagnostic, frame_start)
             self._handle_frame(frame, frame_start, diagnostic)
         consumed_samples = consumed * hop_length
         self._processed_samples += consumed_samples
         self._pending = self._pending[consumed_samples:]
 
-    def _emit_audio_chunk(
-        self, samples: NDArray[np.float32], start_sample: int
-    ) -> None:
-        """Deliver newly captured samples to an optional recording observer."""
-        if self._on_audio_chunk is None:
-            return
-        try:
-            self._on_audio_chunk(np.asarray(samples, dtype=np.float32), start_sample)
-        except Exception:
-            # Recording must not interrupt microphone processing.
-            return
-
-    def _emit_frame_diagnostic(self, diagnostic: object) -> None:
-        """Deliver one frame-level VAD diagnostic to the optional observer."""
+    def _emit_frame_diagnostic(self, diagnostic: object, sample_index: int) -> None:
+        """Deliver one frame diagnostic and its absolute audio sample index."""
         if self._on_frame_diagnostic is None:
             return
         try:
-            self._on_frame_diagnostic(diagnostic)
+            self._on_frame_diagnostic(diagnostic, sample_index)
+        except TypeError:
+            # Preserve compatibility with existing one-argument callbacks.
+            try:
+                self._on_frame_diagnostic(diagnostic)
+            except Exception:
+                return
         except Exception:
             # Diagnostic consumers must not interrupt audio processing.
+            return
+
+    def _emit_audio_chunk(
+        self, samples: NDArray[np.float32], sample_start: int
+    ) -> None:
+        """Deliver newly captured samples to an optional raw-audio recorder."""
+        if self._on_audio_chunk is None:
+            return
+        try:
+            self._on_audio_chunk(samples.copy(), sample_start)
+        except Exception:
+            # Recording failures must not terminate the VAD processing worker.
             return
 
     def _handle_frame(self, frame: NDArray[np.float32], frame_start: int, diagnostic: object) -> None:

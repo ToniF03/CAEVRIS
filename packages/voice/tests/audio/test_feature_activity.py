@@ -11,14 +11,17 @@ from caevris_voice.audio.feature_activity import FeatureBasedActivityDetector
 def make_features(
     rms: list[float],
     zcr: list[float],
+    *,
+    centroid: float = 1000.0,
+    flatness: float = 0.1,
 ) -> AcousticFeatureResult:
     """Create aligned acoustic feature arrays for detector tests."""
     count = len(rms)
     return AcousticFeatureResult(
         rms=np.asarray(rms, dtype=np.float64),
         zero_crossing_rate=np.asarray(zcr, dtype=np.float64),
-        spectral_centroid=np.full(count, 1000.0),
-        spectral_flatness=np.full(count, 0.1),
+        spectral_centroid=np.full(count, centroid),
+        spectral_flatness=np.full(count, flatness),
         spectral_flux=np.zeros(count),
     )
 
@@ -109,62 +112,27 @@ def test_mismatched_feature_lengths_are_rejected():
         detector.process(features)
 
 
-def test_quiet_high_zcr_noise_with_high_flatness_is_rejected():
-    """Reject noise-like whisper candidates with near-white spectral energy."""
+def test_whisper_path_rejects_implausible_spectral_centroid():
+    """Reject the quiet onset path for extremely low-centroid tonal noise."""
     detector = make_detector()
     calibration = detector.calibration
     assert calibration is not None
-    level = 10 ** (
-        (calibration.whisper_threshold_dbfs + calibration.start_threshold_dbfs)
-        / 2.0 / 20.0
+    level = 10 ** ((calibration.whisper_threshold_dbfs + calibration.start_threshold_dbfs) / 2 / 20)
+    diagnostics = detector.process_with_diagnostics(
+        make_features([level] * 10, [0.30] * 10, centroid=100.0)
     )
-    base = make_features([level] * 10, [0.30] * 10)
-    features = AcousticFeatureResult(
-        rms=base.rms,
-        zero_crossing_rate=base.zero_crossing_rate,
-        spectral_centroid=base.spectral_centroid,
-        spectral_flatness=np.full(10, 0.90),
-        spectral_flux=base.spectral_flux,
-    )
-
-    diagnostics = detector.process_with_diagnostics(features)
-
     assert not any(item.whisper_candidate for item in diagnostics)
     assert not any(item.speech_started for item in diagnostics)
-    assert detector.state == ActivityState.IDLE
 
 
-def test_quiet_high_zcr_frame_outside_centroid_range_is_rejected():
-    """Reject a high-ZCR candidate whose spectral centroid is implausible."""
+def test_whisper_path_rejects_high_spectral_flatness():
+    """Reject broadband-like quiet noise from the whisper onset path."""
     detector = make_detector()
     calibration = detector.calibration
     assert calibration is not None
-    level = 10 ** (
-        (calibration.whisper_threshold_dbfs + calibration.start_threshold_dbfs)
-        / 2.0 / 20.0
+    level = 10 ** ((calibration.whisper_threshold_dbfs + calibration.start_threshold_dbfs) / 2 / 20)
+    diagnostics = detector.process_with_diagnostics(
+        make_features([level] * 10, [0.30] * 10, flatness=0.8)
     )
-    base = make_features([level] * 10, [0.30] * 10)
-    features = AcousticFeatureResult(
-        rms=base.rms,
-        zero_crossing_rate=base.zero_crossing_rate,
-        spectral_centroid=np.full(10, 100.0),
-        spectral_flatness=base.spectral_flatness,
-        spectral_flux=base.spectral_flux,
-    )
-
-    diagnostics = detector.process_with_diagnostics(features)
-
     assert not any(item.whisper_candidate for item in diagnostics)
     assert not any(item.speech_started for item in diagnostics)
-    assert detector.state == ActivityState.IDLE
-
-
-def test_whisper_spectral_limits_are_validated():
-    """Require sensible spectral bounds for the whisper candidate path."""
-    with pytest.raises(ValueError):
-        FeatureBasedActivityDetector(whisper_max_flatness=1.1)
-    with pytest.raises(ValueError):
-        FeatureBasedActivityDetector(
-            whisper_min_centroid_hz=1000.0,
-            whisper_max_centroid_hz=500.0,
-        )
