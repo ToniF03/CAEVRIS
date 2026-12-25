@@ -77,13 +77,40 @@ def summarize_results(results: list[ActivityResult]) -> dict:
     }
 
 
+def summarize_release(
+    results: list[ActivityResult],
+    frame_duration_seconds: float,
+) -> dict:
+    """Measure when the detector returns to IDLE during a trailing-silence phase."""
+    if not results:
+        raise ValueError("Cannot summarize an empty trailing-silence sequence.")
+    if not np.isfinite(frame_duration_seconds) or frame_duration_seconds <= 0:
+        raise ValueError("Frame duration must be positive and finite.")
+
+    end_indices = [index for index, result in enumerate(results) if result.speech_ended]
+    return {
+        "frames": len(results),
+        "duration_seconds": len(results) * frame_duration_seconds,
+        "initial_state": results[0].state.value,
+        "returned_to_idle": results[-1].state.value == "idle",
+        "speech_ended": bool(end_indices),
+        "release_frame_index": end_indices[0] if end_indices else None,
+        "release_latency_seconds": (
+            (end_indices[0] + 1) * frame_duration_seconds if end_indices else None
+        ),
+        "final_state": results[-1].state.value,
+        "active_frames": int(sum(result.is_speech for result in results)),
+    }
+
+
 def evaluate_legacy(
     audio: np.ndarray,
     calibration_audio: np.ndarray,
     sample_rate: int,
     block_size: int,
-) -> dict:
-    """Calibrate and evaluate the existing adaptive block-based VAD."""
+    tail_silence_seconds: float = 0.7,
+) -> tuple[dict, dict]:
+    """Evaluate the legacy VAD separately on recording and trailing silence."""
     monitor = AudioMonitor()
     detector = AdaptiveAudioActivityDetector(
         sample_rate=sample_rate,
@@ -98,12 +125,22 @@ def evaluate_legacy(
     if not detector.is_calibrated:
         raise RuntimeError("Legacy VAD did not complete its one-second calibration.")
 
-    results = [
+    original_results = [
         detector.process(monitor.analyze(block))
         for block in split_blocks(audio, block_size)
     ]
-    return summarize_results(results)
-
+    tail_audio = np.zeros(
+        int(round(sample_rate * tail_silence_seconds)),
+        dtype=np.float32,
+    )
+    tail_results = [
+        detector.process(monitor.analyze(block))
+        for block in split_blocks(tail_audio, block_size)
+    ]
+    return (
+        summarize_results(original_results),
+        summarize_release(tail_results, block_size / sample_rate),
+    )
 
 def evaluate_feature_based(
     audio: np.ndarray,
@@ -111,8 +148,9 @@ def evaluate_feature_based(
     extractor: FeatureExtractor,
     hop_length_ms: float,
     segment_name: str,
-) -> tuple[dict, list[dict]]:
-    """Evaluate feature VAD and return its summary plus frame-level trace rows."""
+    tail_silence_seconds: float = 0.7,
+) -> tuple[dict, dict, list[dict]]:
+    """Evaluate original audio and trailing silence with continuous VAD state."""
     calibration_features = compute_acoustic_features(
         extractor.extract(calibration_audio)
     )
@@ -120,27 +158,27 @@ def evaluate_feature_based(
     detector.calibrate(calibration_features)
 
     recording_features = compute_acoustic_features(extractor.extract(audio))
-    diagnostics = detector.process_with_diagnostics(recording_features)
-    results = [
+    original_diagnostics = detector.process_with_diagnostics(recording_features)
+    original_results = [
         ActivityResult(
             state=item.state,
             is_speech=item.is_speech,
             speech_started=item.speech_started,
             speech_ended=item.speech_ended,
         )
-        for item in diagnostics
+        for item in original_diagnostics
     ]
-    summary = summarize_results(results)
+    summary = summarize_results(original_results)
     summary["calibration_noise_floor_dbfs"] = detector.calibration.noise_floor_dbfs
     summary["calibration_noise_zcr_p95"] = detector.calibration.noise_zcr_p95
     summary["start_threshold_dbfs"] = detector.calibration.start_threshold_dbfs
     summary["stop_threshold_dbfs"] = detector.calibration.stop_threshold_dbfs
     summary["whisper_threshold_dbfs"] = detector.calibration.whisper_threshold_dbfs
 
-    energy_only = sum(item.energy_candidate and not item.whisper_candidate for item in diagnostics)
-    whisper_only = sum(item.whisper_candidate and not item.energy_candidate for item in diagnostics)
-    both = sum(item.energy_candidate and item.whisper_candidate for item in diagnostics)
-    neither = sum(not item.candidate for item in diagnostics)
+    energy_only = sum(item.energy_candidate and not item.whisper_candidate for item in original_diagnostics)
+    whisper_only = sum(item.whisper_candidate and not item.energy_candidate for item in original_diagnostics)
+    both = sum(item.energy_candidate and item.whisper_candidate for item in original_diagnostics)
+    neither = sum(not item.candidate for item in original_diagnostics)
     summary["decision_path_counts"] = {
         "energy_only": int(energy_only),
         "whisper_only": int(whisper_only),
@@ -150,25 +188,53 @@ def evaluate_feature_based(
         "whisper_triggered": int(whisper_only + both),
     }
 
-    trace_rows = []
-    for frame_index, item in enumerate(diagnostics):
-        trace_rows.append(
-            {
-                "segment": segment_name,
-                "frame_index": frame_index,
-                "segment_time_seconds": frame_index * hop_length_ms / 1000.0,
-                "rms_dbfs": item.rms_dbfs,
-                "zcr": item.zcr,
-                "energy_candidate": item.energy_candidate,
-                "whisper_candidate": item.whisper_candidate,
-                "candidate": item.candidate,
-                "state": item.state.value,
-                "is_speech": item.is_speech,
-                "speech_started": item.speech_started,
-                "speech_ended": item.speech_ended,
-            }
+    tail_audio = np.zeros(
+        int(round(extractor.config.sample_rate * tail_silence_seconds)),
+        dtype=np.float32,
+    )
+    tail_features = compute_acoustic_features(extractor.extract(tail_audio))
+    tail_diagnostics = detector.process_with_diagnostics(tail_features)
+    tail_results = [
+        ActivityResult(
+            state=item.state,
+            is_speech=item.is_speech,
+            speech_started=item.speech_started,
+            speech_ended=item.speech_ended,
         )
-    return summary, trace_rows
+        for item in tail_diagnostics
+    ]
+    tail_summary = summarize_release(tail_results, hop_length_ms / 1000.0)
+
+    trace_rows = []
+    phases = (
+        ("recording", original_diagnostics, 0.0),
+        ("trailing_silence", tail_diagnostics, audio.size / extractor.config.sample_rate),
+    )
+    for phase, phase_diagnostics, time_offset in phases:
+        for frame_index, item in enumerate(phase_diagnostics):
+            trace_rows.append(
+                {
+                    "segment": segment_name,
+                    "phase": phase,
+                    "frame_index": frame_index,
+                    "segment_time_seconds": frame_index * hop_length_ms / 1000.0,
+                    "session_time_seconds": time_offset + frame_index * hop_length_ms / 1000.0,
+                    "rms_dbfs": item.rms_dbfs,
+                    "zcr": item.zcr,
+                    "start_threshold_dbfs": detector.calibration.start_threshold_dbfs,
+                    "stop_threshold_dbfs": detector.calibration.stop_threshold_dbfs,
+                    "whisper_threshold_dbfs": detector.calibration.whisper_threshold_dbfs,
+                    "energy_candidate": item.energy_candidate,
+                    "whisper_candidate": item.whisper_candidate,
+                    "candidate": item.candidate,
+                    "hold_candidate": item.hold_candidate,
+                    "state": item.state.value,
+                    "is_speech": item.is_speech,
+                    "speech_started": item.speech_started,
+                    "speech_ended": item.speech_ended,
+                }
+            )
+    return summary, tail_summary, trace_rows
 
 
 def write_trace_csv(rows: list[dict], output_path: Path) -> None:
@@ -205,6 +271,12 @@ def main() -> None:
         default=Path("recordings/calibration/vad_feature_trace.csv"),
         help="Path of the frame-level feature VAD CSV trace.",
     )
+    parser.add_argument(
+        "--tail-silence",
+        type=float,
+        default=0.7,
+        help="Seconds of digital silence appended after each recording for release evaluation.",
+    )
     args = parser.parse_args()
 
     sample_rate = 16000
@@ -227,10 +299,14 @@ def main() -> None:
         "distance": args.input_dir / "distance.wav",
     }
 
+    if not np.isfinite(args.tail_silence) or args.tail_silence <= 0:
+        raise SystemExit("--tail-silence must be a positive finite number.")
+
     report = {
         "sample_rate": sample_rate,
         "legacy_block_size": block_size,
         "feature_hop_ms": hop_length_ms,
+        "tail_silence_seconds": args.tail_silence,
         "calibration_file": silence_path.name,
         "results": {},
     }
@@ -241,22 +317,31 @@ def main() -> None:
             raise SystemExit(f"Missing recording for '{label}': {path}")
 
         audio = load_pcm16_mono(path, sample_rate)
-        feature_summary, trace_rows = evaluate_feature_based(
+        feature_summary, feature_tail, trace_rows = evaluate_feature_based(
             audio,
             calibration_audio,
             extractor,
             hop_length_ms,
             label,
+            args.tail_silence,
+        )
+        legacy_summary, legacy_tail = evaluate_legacy(
+            audio,
+            calibration_audio,
+            sample_rate,
+            block_size,
+            args.tail_silence,
         )
         all_trace_rows.extend(trace_rows)
         report["results"][label] = {
-            "legacy_adaptive_vad": evaluate_legacy(
-                audio,
-                calibration_audio,
-                sample_rate,
-                block_size,
-            ),
-            "feature_based_vad": feature_summary,
+            "legacy_adaptive_vad": {
+                "recording": legacy_summary,
+                "trailing_silence": legacy_tail,
+            },
+            "feature_based_vad": {
+                "recording": feature_summary,
+                "trailing_silence": feature_tail,
+            },
         }
 
     write_trace_csv(all_trace_rows, args.trace_output)
@@ -269,13 +354,16 @@ def main() -> None:
     print(f"Feature trace saved to: {args.trace_output}")
     for label, values in report["results"].items():
         print(f"\n{label.upper()}")
-        for detector_name, metrics in values.items():
+        for detector_name, phases in values.items():
+            recording_metrics = phases["recording"]
+            tail_metrics = phases["trailing_silence"]
             print(
                 f"  {detector_name:24s} "
-                f"active={metrics['active_ratio'] * 100:6.2f}% "
-                f"starts={metrics['speech_starts']:2d} "
-                f"ends={metrics['speech_ends']:2d} "
-                f"transitions={metrics['state_transitions']:2d}"
+                f"active={recording_metrics['active_ratio'] * 100:6.2f}% "
+                f"starts={recording_metrics['speech_starts']:2d} "
+                f"ends={recording_metrics['speech_ends']:2d} "
+                f"tail_final={tail_metrics['final_state']:8s} "
+                f"release={tail_metrics['release_latency_seconds']}"
             )
 
 
