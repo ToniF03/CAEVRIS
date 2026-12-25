@@ -22,7 +22,13 @@ class FeatureVADCalibration:
 
 @dataclass(frozen=True, slots=True)
 class FeatureVADFrameDiagnostic:
-    """Capture feature decisions and the resulting state for one frame."""
+    """Expose acoustic decisions separately from the speech-segment lifecycle.
+
+    ``speech_candidate`` describes the current frame's raw onset decision.
+    ``speech_active`` describes confirmed activity on the current frame.
+    ``speech_segment_active`` remains true during the configured endpointing
+    hangover, while ``speech_endpointing`` identifies that release phase.
+    """
 
     rms_dbfs: float
     zcr: float
@@ -31,9 +37,17 @@ class FeatureVADFrameDiagnostic:
     candidate: bool
     hold_candidate: bool
     state: ActivityState
-    is_speech: bool
+    speech_candidate: bool
+    speech_active: bool
+    speech_segment_active: bool
+    speech_endpointing: bool
     speech_started: bool
     speech_ended: bool
+
+    @property
+    def is_speech(self) -> bool:
+        """Return the legacy segment-level speech flag for compatibility."""
+        return self.speech_segment_active
 
 
 class FeatureBasedActivityDetector:
@@ -173,7 +187,11 @@ class FeatureBasedActivityDetector:
         return arrays
 
     def process(self, features: AcousticFeatureResult) -> list[ActivityResult]:
-        """Process frames and return one activity result per frame.
+        """Process frames and return segment-level activity results.
+
+        ``ActivityResult.is_speech`` intentionally retains its historical
+        segment-level meaning, including the STOPPING hangover. Use
+        ``process_with_diagnostics`` when frame-level decisions are needed.
 
         Args:
             features: Acoustic features for consecutive frames.
@@ -238,7 +256,12 @@ class FeatureBasedActivityDetector:
                     candidate=candidate,
                     hold_candidate=hold_candidate,
                     state=result.state,
-                    is_speech=result.is_speech,
+                    speech_candidate=candidate,
+                    speech_active=(
+                        result.state == ActivityState.ACTIVE and hold_candidate
+                    ),
+                    speech_segment_active=result.is_speech,
+                    speech_endpointing=result.state == ActivityState.STOPPING,
                     speech_started=result.speech_started,
                     speech_ended=result.speech_ended,
                 )
