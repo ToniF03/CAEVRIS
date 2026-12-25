@@ -13,6 +13,8 @@ from collections.abc import Mapping
 import numpy as np
 from numpy.typing import NDArray
 
+from caevris_voice.audio.resampling import resample_audio
+
 from .tts import TTSOutput, TTSRequest, TTSVoice
 
 
@@ -23,9 +25,10 @@ class PiperProviderError(RuntimeError):
 class PiperTTSProvider:
     """Adapt a running Piper HTTP server to the CAEVRIS TTSProvider contract.
 
-    Piper is intentionally run in its separate Python 3.13 environment. CAEVRIS
-    communicates with it over localhost HTTP, so Piper's runtime dependencies do
-    not need to be installed in the main voice package environment.
+    ``sample_rate`` describes Piper's native WAV rate. ``output_sample_rate``
+    describes the rate returned to CAEVRIS and requested through TTSRequest.
+    Keeping both explicit prevents sample-rate metadata from being changed
+    without actually converting the waveform.
     """
 
     def __init__(
@@ -35,20 +38,21 @@ class PiperTTSProvider:
         voice_id: str,
         language: str,
         sample_rate: int,
+        output_sample_rate: int | None = None,
         model_version: str = "unversioned",
         length_scale: float = 1.0,
         pronunciation_overrides: Mapping[str, str] | None = None,
         timeout_seconds: float = 60.0,
     ) -> None:
-        """Configure one Piper model and its explicit pronunciation substitutions."""
+        """Configure Piper's native rate and CAEVRIS's desired output rate."""
         if not base_url.startswith(("http://", "https://")):
             raise ValueError("base_url must be an HTTP(S) URL")
         if not voice_id.strip() or not language.strip():
             raise ValueError("voice_id and language must not be empty")
-        if isinstance(sample_rate, bool) or not isinstance(sample_rate, int):
-            raise TypeError("sample_rate must be an integer")
-        if sample_rate <= 0:
-            raise ValueError("sample_rate must be positive")
+        self._validate_sample_rate("sample_rate", sample_rate)
+        if output_sample_rate is None:
+            output_sample_rate = sample_rate
+        self._validate_sample_rate("output_sample_rate", output_sample_rate)
         if not 0.5 <= length_scale <= 2.0:
             raise ValueError("length_scale must be between 0.5 and 2.0")
         if timeout_seconds <= 0:
@@ -60,6 +64,7 @@ class PiperTTSProvider:
         self._voice_id = voice_id
         self._language = language
         self._sample_rate = sample_rate
+        self._output_sample_rate = output_sample_rate
         self._model_version = model_version
         self._length_scale = float(length_scale)
         self._timeout_seconds = float(timeout_seconds)
@@ -68,6 +73,14 @@ class PiperTTSProvider:
         for source, replacement in self._pronunciation_overrides.items():
             if not source.strip() or not replacement.strip():
                 raise ValueError("pronunciation overrides must contain non-empty text")
+
+    @staticmethod
+    def _validate_sample_rate(name: str, value: int) -> None:
+        """Reject booleans and non-positive/non-integer sample-rate values."""
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise TypeError(f"{name} must be an integer")
+        if value <= 0:
+            raise ValueError(f"{name} must be positive")
 
     @property
     def provider_name(self) -> str:
@@ -97,7 +110,7 @@ class PiperTTSProvider:
         ]
 
     def synthesize(self, request: TTSRequest) -> TTSOutput:
-        """Request WAV audio from Piper and decode it to normalized float32 mono."""
+        """Synthesize with Piper, then convert the decoded waveform if needed."""
         if request.voice_id != self._voice_id:
             raise PiperProviderError(
                 f"request voice {request.voice_id!r} does not match configured "
@@ -108,11 +121,10 @@ class PiperTTSProvider:
                 f"request language {request.language!r} does not match "
                 f"configured language {self._language!r}"
             )
-        if request.sample_rate != self._sample_rate:
+        if request.sample_rate != self._output_sample_rate:
             raise PiperProviderError(
-                f"Piper voice runs at {self._sample_rate} Hz; "
-                f"request asked for {request.sample_rate} Hz. "
-                "Resampling must be performed by a separate audio component."
+                f"adapter outputs {self._output_sample_rate} Hz; "
+                f"request asked for {request.sample_rate} Hz"
             )
 
         synthesis_text = self._apply_pronunciation_overrides(request.text)
@@ -139,16 +151,32 @@ class PiperTTSProvider:
                 f"Could not reach Piper HTTP service at {self._base_url}: {exc}"
             ) from exc
 
-        audio, sample_rate = self._decode_wav(wav_bytes)
+        audio, native_sample_rate = self._decode_wav(wav_bytes)
+        if native_sample_rate != self._sample_rate:
+            raise PiperProviderError(
+                f"Piper returned {native_sample_rate} Hz, but the configured "
+                f"native rate is {self._sample_rate} Hz"
+            )
+
+        if native_sample_rate != self._output_sample_rate:
+            audio = resample_audio(
+                audio,
+                original_sample_rate=native_sample_rate,
+                target_sample_rate=self._output_sample_rate,
+            )
+
         return TTSOutput(
             audio=audio,
-            sample_rate=sample_rate,
+            sample_rate=self._output_sample_rate,
             synthesis_text=synthesis_text,
         )
 
     def check_health(self) -> bool:
         """Return whether the configured Piper HTTP server reports healthy."""
-        request_object = urllib.request.Request(f"{self._base_url}/health", method="GET")
+        request_object = urllib.request.Request(
+            f"{self._base_url}/health",
+            method="GET",
+        )
         try:
             with urllib.request.urlopen(
                 request_object, timeout=self._timeout_seconds
@@ -162,7 +190,10 @@ class PiperTTSProvider:
         """Replace configured whole-word spellings with TTS-friendly readings."""
         transformed = text
         for source, replacement in self._pronunciation_overrides.items():
-            pattern = re.compile(rf"(?<!\w){re.escape(source)}(?!\w)", re.IGNORECASE)
+            pattern = re.compile(
+                rf"(?<!\w){re.escape(source)}(?!\w)",
+                re.IGNORECASE,
+            )
             transformed = pattern.sub(lambda _: replacement, transformed)
         return transformed
 
@@ -178,17 +209,27 @@ class PiperTTSProvider:
                 compression = wav_file.getcomptype()
                 frames = wav_file.readframes(frame_count)
         except (wave.Error, EOFError) as exc:
-            raise PiperProviderError(f"Piper returned an invalid WAV response: {exc}") from exc
+            raise PiperProviderError(
+                f"Piper returned an invalid WAV response: {exc}"
+            ) from exc
 
         if channels != 1:
-            raise PiperProviderError(f"Piper returned {channels} channels; mono is required")
+            raise PiperProviderError(
+                f"Piper returned {channels} channels; mono is required"
+            )
         if sample_width != 2 or compression != "NONE":
-            raise PiperProviderError("Piper must return uncompressed 16-bit PCM WAV")
+            raise PiperProviderError(
+                "Piper must return uncompressed 16-bit PCM WAV"
+            )
         if sample_rate <= 0 or frame_count <= 0:
-            raise PiperProviderError("Piper returned an empty or invalid WAV stream")
+            raise PiperProviderError(
+                "Piper returned an empty or invalid WAV stream"
+            )
 
         pcm = np.frombuffer(frames, dtype="<i2")
         if pcm.size != frame_count:
-            raise PiperProviderError("Piper WAV frame count does not match its payload")
+            raise PiperProviderError(
+                "Piper WAV frame count does not match its payload"
+            )
         audio = pcm.astype(np.float32) / 32768.0
         return audio, sample_rate

@@ -86,6 +86,7 @@ def make_provider(base_url: str, **kwargs: object) -> PiperTTSProvider:
         "voice_id": "de_DE-thorsten-medium",
         "language": "de-DE",
         "sample_rate": 22_050,
+        "output_sample_rate": 16_000,
         "model_version": "test-model-revision",
         "pronunciation_overrides": {"CAEVRIS": "Sävris"},
     }
@@ -116,19 +117,21 @@ def test_synthesizes_and_rewrites_wake_word(piper_server: str) -> None:
         text="Hey CAEVRIS!",
         language="de-DE",
         voice_id="de_DE-thorsten-medium",
-        sample_rate=22_050,
+        sample_rate=16_000,
     )
 
     result = TTSService().synthesize(provider, request)
 
     assert result.text == "Hey CAEVRIS!"
     assert result.synthesis_text == "Hey Sävris!"
-    assert result.sample_rate == 22_050
+    assert result.sample_rate == 16_000
+    assert result.audio.size == round(4 * 16_000 / 22_050)
     assert result.provider_name == "piper-http"
     assert result.model_name == "de_DE-thorsten-medium"
     assert result.model_version == "test-model-revision"
     assert result.audio.dtype == np.float32
-    assert result.audio.tolist() == pytest.approx([0.0, 0.25, -0.25, 0.5])
+    assert np.all(np.isfinite(result.audio))
+    assert np.all(np.abs(result.audio) <= 1.0)
     assert FakePiperHandler.requests[-1]["text"] == "Hey Sävris!"
     assert FakePiperHandler.requests[-1]["length_scale"] == 1.0
 
@@ -162,13 +165,17 @@ def test_rejects_wrong_language(piper_server: str) -> None:
         provider.synthesize(request)
 
 
-def test_rejects_sample_rate_that_requires_resampling(piper_server: str) -> None:
-    """Keep resampling outside the provider and reject 16-kHz requests."""
+def test_resamples_native_piper_rate_to_requested_output_rate(piper_server: str) -> None:
+    """Convert Piper's 22.05-kHz WAV to the requested 16-kHz output."""
     provider = make_provider(piper_server)
     request = TTSRequest("CAEVRIS", "de-DE", "de_DE-thorsten-medium", 16_000)
 
-    with pytest.raises(PiperProviderError, match="Resampling"):
-        provider.synthesize(request)
+    result = TTSService().synthesize(provider, request)
+
+    assert result.sample_rate == 16_000
+    assert result.audio.dtype == np.float32
+    assert result.audio.size == round(4 * 16_000 / 22_050)
+    assert result.synthesis_text == "Sävris"
 
 
 def test_tts_service_preserves_original_and_synthesis_text(piper_server: str) -> None:
@@ -176,7 +183,7 @@ def test_tts_service_preserves_original_and_synthesis_text(piper_server: str) ->
     provider = make_provider(piper_server)
     result = TTSService().synthesize(
         provider,
-        TTSRequest("CAEVRIS", "de-DE", "de_DE-thorsten-medium", 22_050),
+        TTSRequest("CAEVRIS", "de-DE", "de_DE-thorsten-medium", 16_000),
     )
 
     assert result.text == "CAEVRIS"
@@ -195,7 +202,21 @@ def test_rejects_stereo_wav_response(piper_server: str) -> None:
     try:
         with pytest.raises(PiperProviderError, match="mono"):
             make_provider(piper_server).synthesize(
-                TTSRequest("CAEVRIS", "de-DE", "de_DE-thorsten-medium", 22_050)
+                TTSRequest("CAEVRIS", "de-DE", "de_DE-thorsten-medium", 16_000)
+            )
+    finally:
+        FakePiperHandler.wav_response = make_wav()
+
+
+
+def test_rejects_unexpected_native_wav_sample_rate(piper_server: str) -> None:
+    """Reject server audio whose native rate differs from adapter configuration."""
+    provider = make_provider(piper_server)
+    FakePiperHandler.wav_response = make_wav(sample_rate=24_000)
+    try:
+        with pytest.raises(PiperProviderError, match="configured native rate"):
+            provider.synthesize(
+                TTSRequest("CAEVRIS", "de-DE", "de_DE-thorsten-medium", 16_000)
             )
     finally:
         FakePiperHandler.wav_response = make_wav()
