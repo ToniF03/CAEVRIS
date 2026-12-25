@@ -175,9 +175,12 @@ def evaluate_feature_based(
     summary["stop_threshold_dbfs"] = detector.calibration.stop_threshold_dbfs
     summary["whisper_threshold_dbfs"] = detector.calibration.whisper_threshold_dbfs
 
-    energy_only = sum(item.energy_candidate and not item.whisper_candidate for item in original_diagnostics)
-    whisper_only = sum(item.whisper_candidate and not item.energy_candidate for item in original_diagnostics)
-    both = sum(item.energy_candidate and item.whisper_candidate for item in original_diagnostics)
+    energy_only = sum(item.energy_candidate and not item.whisper_candidate
+                      for item in original_diagnostics)
+    whisper_only = sum(item.whisper_candidate and not item.energy_candidate
+                       for item in original_diagnostics)
+    both = sum(item.energy_candidate and item.whisper_candidate
+               for item in original_diagnostics)
     neither = sum(not item.candidate for item in original_diagnostics)
     summary["decision_path_counts"] = {
         "energy_only": int(energy_only),
