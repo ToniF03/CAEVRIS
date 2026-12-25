@@ -22,13 +22,14 @@ class FeatureVADCalibration:
 
 @dataclass(frozen=True, slots=True)
 class FeatureVADFrameDiagnostic:
-    """Capture the feature decisions and state transition for one audio frame."""
+    """Capture feature decisions and the resulting state for one frame."""
 
     rms_dbfs: float
     zcr: float
     energy_candidate: bool
     whisper_candidate: bool
     candidate: bool
+    hold_candidate: bool
     state: ActivityState
     is_speech: bool
     speech_started: bool
@@ -38,14 +39,10 @@ class FeatureVADFrameDiagnostic:
 class FeatureBasedActivityDetector:
     """Detect speech using calibrated energy and a high-ZCR whisper path.
 
-    The detector processes frame-level acoustic features. Energy is the
-    primary activity signal. A secondary zero-crossing-rate path can admit
-    quieter, noise-like speech when it is sufficiently above the calibrated
-    background level. Temporal hysteresis rejects isolated short events.
-
-    This is an experimental, rule-based detector rather than a trained
-    speech classifier. Its thresholds must be calibrated using a representative
-    segment containing background noise but no speech.
+    A stricter start condition avoids activating on weak background changes.
+    Once speech has started, a lower release threshold keeps the detector
+    active through ordinary within-word level fluctuations. This is a
+    rule-based VAD, not a trained speech classifier.
     """
 
     def __init__(
@@ -59,24 +56,21 @@ class FeatureBasedActivityDetector:
         min_speech_duration: float = 0.15,
         min_silence_duration: float = 0.5,
     ) -> None:
-        """Initialize timing and feature thresholds.
+        """Initialize timing and acoustic decision thresholds.
 
         Args:
             hop_length_ms: Time between consecutive feature frames.
-            start_margin_db: Energy margin above the measured noise floor
-                required for ordinary speech detection.
-            stop_margin_db: Energy margin above noise used for the release
-                threshold.
-            whisper_margin_db: Lower energy margin for the high-ZCR path.
-            zcr_margin: Required increase above the calibrated noise ZCR
-                95th percentile for the whisper path.
-            min_speech_duration: Consecutive candidate duration required to
-                confirm speech.
-            min_silence_duration: Consecutive non-candidate duration required
-                to end speech.
+            start_margin_db: Required energy margin above calibrated noise
+                for ordinary speech onset.
+            stop_margin_db: Lower energy margin used to keep speech active.
+            whisper_margin_db: Energy margin used by the high-ZCR onset path.
+            zcr_margin: Required increase above calibrated noise ZCR.
+            min_speech_duration: Consecutive onset duration needed to confirm
+                speech.
+            min_silence_duration: Release duration needed to end speech.
 
         Raises:
-            ValueError: If a duration or margin is invalid.
+            ValueError: If a threshold or duration is invalid.
         """
         values = (
             hop_length_ms,
@@ -115,18 +109,16 @@ class FeatureBasedActivityDetector:
         return self.calibration is not None
 
     def calibrate(self, noise_features: AcousticFeatureResult) -> FeatureVADCalibration:
-        """Calibrate thresholds from a feature result containing noise only.
+        """Calibrate thresholds from a recording containing background noise only.
 
-        The 90th percentile of frame RMS defines the noise floor. The 95th
-        percentile of zero-crossing rate defines the background ZCR boundary.
-        Calibration data must not contain speech.
+        The 90th percentile of frame RMS estimates the noise floor, while the
+        95th percentile of ZCR defines the background ZCR boundary.
 
         Args:
-            noise_features: Acoustic features extracted from a noise-only
-                recording, ideally several seconds long.
+            noise_features: Acoustic features from a noise-only recording.
 
         Returns:
-            The thresholds and noise statistics selected for this detector.
+            The calculated calibration thresholds.
 
         Raises:
             ValueError: If calibration features are empty or invalid.
@@ -155,7 +147,7 @@ class FeatureBasedActivityDetector:
         return self.calibration
 
     def _validate_features(self, features: AcousticFeatureResult) -> tuple[NDArray, ...]:
-        """Validate and normalize frame feature arrays before processing."""
+        """Validate and normalize all acoustic feature arrays."""
         arrays = (
             np.asarray(features.rms, dtype=np.float64),
             np.asarray(features.zero_crossing_rate, dtype=np.float64),
@@ -181,16 +173,13 @@ class FeatureBasedActivityDetector:
         return arrays
 
     def process(self, features: AcousticFeatureResult) -> list[ActivityResult]:
-        """Process feature frames and return one activity result per frame.
-
-        This compatibility method delegates to :meth:`process_with_diagnostics`
-        and discards the diagnostic metadata.
+        """Process frames and return one activity result per frame.
 
         Args:
-            features: Acoustic features for consecutive audio frames.
+            features: Acoustic features for consecutive frames.
 
         Returns:
-            Activity results in the same order as the input frames.
+            Activity results in input order.
 
         Raises:
             RuntimeError: If calibration has not been performed.
@@ -210,17 +199,13 @@ class FeatureBasedActivityDetector:
     def process_with_diagnostics(
         self, features: AcousticFeatureResult
     ) -> list[FeatureVADFrameDiagnostic]:
-        """Process feature frames and retain the decision path for each frame.
-
-        The energy and whisper rules are evaluated independently. This makes
-        overlapping triggers visible instead of attributing every accepted
-        frame to only one rule.
+        """Process frames and retain onset, hold, and state diagnostics.
 
         Args:
-            features: Acoustic features for consecutive audio frames.
+            features: Acoustic features for consecutive frames.
 
         Returns:
-            One diagnostic record for every input frame.
+            One diagnostic record per input frame.
 
         Raises:
             RuntimeError: If calibration has not been performed.
@@ -240,15 +225,18 @@ class FeatureBasedActivityDetector:
                 level_dbfs >= calibration.whisper_threshold_dbfs
                 and frame_zcr >= calibration.noise_zcr_p95 + self.zcr_margin
             )
-            candidate = energy_candidate or whisper_candidate
-            result = self._advance_state(candidate)
+            candidate = bool(energy_candidate or whisper_candidate)
+            hold_candidate = bool(level_dbfs >= calibration.stop_threshold_dbfs)
+
+            result = self._advance_state(candidate, hold_candidate)
             diagnostics.append(
                 FeatureVADFrameDiagnostic(
                     rms_dbfs=float(level_dbfs),
                     zcr=float(frame_zcr),
                     energy_candidate=energy_candidate,
                     whisper_candidate=whisper_candidate,
-                    candidate=bool(candidate),
+                    candidate=candidate,
+                    hold_candidate=hold_candidate,
                     state=result.state,
                     is_speech=result.is_speech,
                     speech_started=result.speech_started,
@@ -258,22 +246,21 @@ class FeatureBasedActivityDetector:
 
         return diagnostics
 
-    def _advance_state(self, candidate: bool) -> ActivityResult:
-        """Advance temporal hysteresis for one feature frame."""
+    def _advance_state(
+        self, start_candidate: bool, hold_candidate: bool
+    ) -> ActivityResult:
+        """Advance the VAD state machine using separate start and hold signals."""
         speech_started = False
         speech_ended = False
         frame_duration = self.hop_length_seconds
 
         if self.state == ActivityState.IDLE:
-            if candidate:
+            if start_candidate:
                 self.state = ActivityState.STARTING
                 self._speech_duration = frame_duration
-                if self._speech_duration >= self.min_speech_duration:
-                    self.state = ActivityState.ACTIVE
-                    speech_started = True
 
         elif self.state == ActivityState.STARTING:
-            if candidate:
+            if start_candidate:
                 self._speech_duration += frame_duration
                 if self._speech_duration >= self.min_speech_duration:
                     self.state = ActivityState.ACTIVE
@@ -283,7 +270,7 @@ class FeatureBasedActivityDetector:
                 self._speech_duration = 0.0
 
         elif self.state == ActivityState.ACTIVE:
-            if not candidate:
+            if not hold_candidate:
                 self.state = ActivityState.STOPPING
                 self._silence_duration = frame_duration
                 if self._silence_duration >= self.min_silence_duration:
@@ -292,7 +279,7 @@ class FeatureBasedActivityDetector:
                     self._reset_durations()
 
         elif self.state == ActivityState.STOPPING:
-            if candidate:
+            if hold_candidate:
                 self.state = ActivityState.ACTIVE
                 self._silence_duration = 0.0
             else:
@@ -316,6 +303,6 @@ class FeatureBasedActivityDetector:
         self._reset_durations()
 
     def _reset_durations(self) -> None:
-        """Clear accumulated candidate and silence durations."""
+        """Clear accumulated onset and release durations."""
         self._speech_duration = 0.0
         self._silence_duration = 0.0
