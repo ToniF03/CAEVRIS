@@ -258,7 +258,7 @@ class FeatureBasedActivityDetector:
                     state=result.state,
                     speech_candidate=candidate,
                     speech_active=(
-                        result.state == ActivityState.ACTIVE and hold_candidate
+                        result.state == ActivityState.ACTIVE and candidate
                     ),
                     speech_segment_active=result.is_speech,
                     speech_endpointing=result.state == ActivityState.STOPPING,
