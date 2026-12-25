@@ -15,8 +15,8 @@ def make_features(rms: list[float], zcr: list[float]) -> SimpleNamespace:
     return SimpleNamespace(
         rms=np.asarray(rms, dtype=np.float64),
         zero_crossing_rate=np.asarray(zcr, dtype=np.float64),
-        spectral_centroid=np.zeros(count, dtype=np.float64),
-        spectral_flatness=np.zeros(count, dtype=np.float64),
+        spectral_centroid=np.full(count, 1000.0, dtype=np.float64),
+        spectral_flatness=np.full(count, 0.1, dtype=np.float64),
         spectral_flux=np.zeros(count, dtype=np.float64),
     )
 
