@@ -7,16 +7,24 @@ import json
 from pathlib import Path
 from typing import Any
 
-
+# Eight broad acoustic classes. ``unknown`` is reserved for inference/review and
+# is intentionally not a supervised training class.
 VALID_LABELS = {
-    "cat_meow", "cat_purring", "cat_movement", "human_speech",
-    "human_whisper", "other_animal", "background_noise", "unknown",
+    "human_speech",
+    "human_vocalization",
+    "mechanical_sound",
+    "impact_sound",
+    "environmental_sound",
+    "animal_sound",
+    "music_sound",
+    "background_noise",
 }
+REVIEWED_STATUSES = {"confirmed_by_user", "confirmed_by_dataset"}
 
 
 @dataclass(frozen=True, slots=True)
 class AudioRecord:
-    """Describe one manually reviewed audio clip and its recording provenance."""
+    """Describe one reviewed clip and its recording/source provenance."""
 
     record_id: str
     label: str
@@ -27,10 +35,14 @@ class AudioRecord:
     start_sample: int | None = None
     end_sample: int | None = None
     source_sha256: str | None = None
+    split: str | None = None
+    source_dataset: str | None = None
+    license: str | None = None
+    attribution: str | None = None
 
 
 def _resolve_dataset_root(manifest_path: Path, payload: dict[str, Any]) -> Path:
-    """Resolve the directory against which manifest clip paths are stored."""
+    """Resolve relative clip paths for the supported manifest layouts."""
     if "records" in payload:
         return manifest_path.parent.parent
     return manifest_path.parent
@@ -41,15 +53,15 @@ def load_reviewed_records(
     *,
     allowed_labels: set[str] | None = None,
 ) -> list[AudioRecord]:
-    """Load only manually confirmed clips from a dataset or review manifest.
+    """Load confirmed user- or dataset-labelled clips, excluding unknown labels.
 
-    Supports the V0.3 review manifest and the existing Terra dataset manifest.
-    Unreviewed proposals are deliberately excluded from training data.
+    External dataset imports may carry official train/validation/test splits.
+    Those splits are preserved by the feature builder rather than randomized.
     """
     path = Path(manifest_path).resolve()
     payload = json.loads(path.read_text(encoding="utf-8"))
     root = _resolve_dataset_root(path, payload)
-    permitted = allowed_labels or VALID_LABELS
+    permitted = allowed_labels if allowed_labels is not None else VALID_LABELS
     raw_records = payload.get("records", payload.get("events", []))
     session_default = (
         payload.get("session_id")
@@ -62,23 +74,19 @@ def load_reviewed_records(
     for item in raw_records:
         label = item.get("label")
         status = item.get("review_status")
-        if status != "confirmed_by_user":
-            continue
-        if label not in permitted:
+        if status not in REVIEWED_STATUSES or label not in permitted:
             continue
         relative_audio = item.get("audio_path") or item.get("clip_path")
         if not relative_audio:
             continue
-        audio_path = (root / relative_audio).resolve()
+        candidate = Path(relative_audio)
+        audio_path = candidate.resolve() if candidate.is_absolute() else (root / candidate).resolve()
         if not audio_path.is_file():
             raise FileNotFoundError(
-                f"Audio clip for {item.get('event_id', 'unknown')} not found: {audio_path}"
+                f"Audio clip for {item.get('event_id', item.get('record_id', 'unknown'))} "
+                f"not found: {audio_path}"
             )
-        session_id = str(
-            item.get("session_id")
-            or item.get("source_session_id")
-            or session_default
-        )
+        session_id = str(item.get("session_id") or item.get("source_session_id") or session_default)
         records.append(AudioRecord(
             record_id=str(item.get("event_id") or item.get("record_id")),
             label=str(label),
@@ -88,14 +96,17 @@ def load_reviewed_records(
             split_group=str(item.get("split_group") or session_id),
             start_sample=item.get("start_sample"),
             end_sample=item.get("end_sample"),
-            source_sha256=source_hash,
+            source_sha256=item.get("source_audio_sha256") or source_hash,
+            split=item.get("split"),
+            source_dataset=item.get("source_dataset") or payload.get("source_dataset"),
+            license=item.get("license"),
+            attribution=item.get("attribution"),
         ))
-
     return records
 
 
 def validate_class_coverage(records: list[AudioRecord]) -> dict[str, int]:
-    """Count reviewed examples per class without inventing missing classes."""
+    """Count examples per supervised class without inventing missing classes."""
     counts = {label: 0 for label in sorted(VALID_LABELS)}
     for record in records:
         counts[record.label] = counts.get(record.label, 0) + 1

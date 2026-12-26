@@ -21,6 +21,9 @@ dev = [
 audio = [
     "sounddevice>=0.5",
 ]
+ml = [
+    "torch>=2.16.0",
+]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/caevris_voice"]

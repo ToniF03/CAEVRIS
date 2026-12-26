@@ -11,6 +11,7 @@ import numpy as np
 
 from .dataset import load_reviewed_records, validate_class_coverage
 from .features import LogMelConfig, extract_log_mel, read_pcm16_mono
+from caevris_voice.audio.resampling import resample_audio
 
 
 def _group_splits(group_ids: list[str], seed: int) -> dict[str, str]:
@@ -52,7 +53,24 @@ def build_feature_dataset(
         )
 
     groups = [record.split_group for record in records]
-    split_by_group = _group_splits(groups, seed)
+    explicit_splits = [record.split for record in records]
+    has_explicit = [split in {"train", "validation", "test"} for split in explicit_splits]
+    if any(has_explicit) and not all(has_explicit):
+        raise ValueError(
+            "Cannot mix records with official splits and records without splits in one build. "
+            "Build external and local datasets separately first."
+        )
+    if all(has_explicit):
+        split_by_group = {}
+        for record in records:
+            previous = split_by_group.setdefault(record.split_group, record.split)
+            if previous != record.split:
+                raise ValueError(
+                    f"Split leakage: group {record.split_group!r} appears in "
+                    f"{previous!r} and {record.split!r}."
+                )
+    else:
+        split_by_group = _group_splits(groups, seed)
     destination = Path(output_dir)
     feature_dir = destination / "features"
     feature_dir.mkdir(parents=True, exist_ok=True)
@@ -61,10 +79,7 @@ def build_feature_dataset(
     for record in records:
         audio, source_rate = read_pcm16_mono(record.audio_path)
         if source_rate != settings.sample_rate:
-            raise ValueError(
-                f"{record.audio_path} has {source_rate} Hz; expected "
-                f"{settings.sample_rate} Hz. Resample explicitly before building."
-            )
+            audio = resample_audio(audio, source_rate, settings.sample_rate)
         features = extract_log_mel(audio, settings)
         digest = hashlib.sha256(record.audio_path.read_bytes()).hexdigest()
         output_name = f"{digest[:20]}.npy"
@@ -81,6 +96,9 @@ def build_feature_dataset(
             "split": split_by_group[record.split_group],
             "start_sample": record.start_sample,
             "end_sample": record.end_sample,
+            "source_dataset": record.source_dataset,
+            "license": record.license,
+            "attribution": record.attribution,
             "feature_shape": list(features.shape),
         })
 
