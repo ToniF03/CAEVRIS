@@ -1,4 +1,4 @@
-"""Offline event proposal and review-clip generation for captured WAV files."""
+"""Offline acoustic event proposals and review-clip generation."""
 
 from __future__ import annotations
 
@@ -12,12 +12,16 @@ import numpy as np
 
 @dataclass(frozen=True, slots=True)
 class EventDetectionConfig:
-    """Set conservative frame-level thresholds for event proposals."""
+    """Configure level- and spectrum-based event proposals."""
 
-    frame_ms: float = 20.0
+    frame_ms: float = 32.0
     hop_ms: float = 10.0
     absolute_threshold_dbfs: float = -72.0
     noise_margin_db: float = 12.0
+    spectral_flux_percentile: float = 95.0
+    spectral_flux_multiplier: float = 1.5
+    spectral_shape_min_centroid_delta_hz: float = 500.0
+    spectral_shape_max_flatness: float = 0.24
     minimum_event_seconds: float = 0.08
     merge_gap_seconds: float = 0.25
     pre_roll_seconds: float = 0.75
@@ -27,18 +31,24 @@ class EventDetectionConfig:
     random_seed: int = 42
 
     def validate(self) -> None:
-        """Validate frame geometry, thresholds, and clip durations."""
+        """Validate frame geometry, thresholds and clip durations."""
         positive = (
             self.frame_ms, self.hop_ms, self.minimum_event_seconds,
             self.merge_gap_seconds, self.pre_roll_seconds,
             self.post_roll_seconds, self.background_clip_seconds,
+            self.spectral_flux_multiplier,
+            self.spectral_shape_min_centroid_delta_hz,
         )
         if not all(np.isfinite(value) and value > 0 for value in positive):
-            raise ValueError("Frame and duration settings must be finite and positive.")
+            raise ValueError("Frame, threshold and duration settings must be finite and positive.")
         if self.hop_ms > self.frame_ms:
             raise ValueError("hop_ms must not exceed frame_ms.")
         if self.absolute_threshold_dbfs > 0 or self.noise_margin_db < 0:
             raise ValueError("Invalid dBFS threshold or noise margin.")
+        if not 50.0 <= self.spectral_flux_percentile <= 100.0:
+            raise ValueError("spectral_flux_percentile must be between 50 and 100.")
+        if not 0.0 < self.spectral_shape_max_flatness <= 1.0:
+            raise ValueError("spectral_shape_max_flatness must be in (0, 1].")
         if self.random_background_clips < 0:
             raise ValueError("random_background_clips cannot be negative.")
 
@@ -56,6 +66,16 @@ class AudioEvent:
     median_dbfs: float
     proposal_reason: str = "energy_above_adaptive_threshold"
     label: str = "unreviewed"
+
+
+@dataclass(frozen=True, slots=True)
+class FrameFeatures:
+    """Store frame-level acoustic measurements used by the detector."""
+
+    rms_dbfs: float
+    spectral_centroid_hz: float
+    spectral_flatness: float
+    spectral_flux: float
 
 
 def read_pcm16_mono(path: str | Path) -> tuple[np.ndarray, int]:
@@ -79,45 +99,100 @@ def _dbfs(frame: np.ndarray) -> float:
     return 20.0 * np.log10(max(rms, 1e-8))
 
 
-def detect_audio_events(
+def extract_frame_features(
     audio: np.ndarray,
     sample_rate: int,
     config: EventDetectionConfig | None = None,
-) -> list[AudioEvent]:
-    """Propose acoustic events using RMS level and a robust noise estimate.
-
-    The detector intentionally does not identify cats, speech, or any source.
-    Every proposal requires human review.
-    """
+) -> tuple[list[FrameFeatures], list[int]]:
+    """Extract overlapping RMS and spectral features from mono audio."""
     settings = config or EventDetectionConfig()
     settings.validate()
     samples = np.asarray(audio, dtype=np.float32)
     if samples.ndim != 1 or samples.size == 0 or not np.isfinite(samples).all():
         raise ValueError("audio must be a non-empty finite mono array.")
-    if sample_rate <= 0:
-        raise ValueError("sample_rate must be positive.")
+    if isinstance(sample_rate, bool) or not isinstance(sample_rate, int) or sample_rate <= 0:
+        raise ValueError("sample_rate must be a positive integer.")
 
-    frame_size = max(1, round(sample_rate * settings.frame_ms / 1000.0))
+    frame_size = max(2, round(sample_rate * settings.frame_ms / 1000.0))
     hop_size = max(1, round(sample_rate * settings.hop_ms / 1000.0))
-    levels: list[float] = []
+    frequencies = np.fft.rfftfreq(frame_size, d=1.0 / sample_rate)
+    window = np.hanning(frame_size).astype(np.float32)
+    features: list[FrameFeatures] = []
     starts: list[int] = []
-    for start in range(0, max(1, samples.size - frame_size + 1), hop_size):
-        frame = samples[start : start + frame_size]
-        if frame.size < frame_size:
-            break
+    previous_normalized: np.ndarray | None = None
+
+    for start in range(0, samples.size - frame_size + 1, hop_size):
+        frame = samples[start:start + frame_size]
+        magnitude = np.abs(np.fft.rfft(frame * window)).astype(np.float64)
+        total = float(np.sum(magnitude))
+        centroid = float(np.sum(frequencies * magnitude) / total) if total > 1e-12 else 0.0
+        flatness = float(
+            np.exp(np.mean(np.log(magnitude + 1e-12)))
+            / (np.mean(magnitude) + 1e-12)
+        )
+        normalized = magnitude / (total + 1e-12)
+        flux = (
+            0.0 if previous_normalized is None
+            else float(np.sum(np.maximum(normalized - previous_normalized, 0.0)))
+        )
+        features.append(FrameFeatures(_dbfs(frame), centroid, flatness, flux))
         starts.append(start)
-        levels.append(_dbfs(frame))
+        previous_normalized = normalized
 
-    if not levels:
+    return features, starts
+
+
+def detect_audio_events(
+    audio: np.ndarray,
+    sample_rate: int,
+    config: EventDetectionConfig | None = None,
+) -> list[AudioEvent]:
+    """Propose events using RMS, spectral novelty and sustained shape changes.
+
+    The spectral-shape path compares frames with a low-level background baseline.
+    It catches sustained tonal changes that a one-frame spectral-flux peak misses.
+    This remains event proposal logic, not source classification.
+    """
+    settings = config or EventDetectionConfig()
+    settings.validate()
+    samples = np.asarray(audio, dtype=np.float32)
+    features, starts = extract_frame_features(samples, sample_rate, settings)
+    if not features:
         return []
-    level_array = np.asarray(levels, dtype=np.float64)
-    noise_floor = float(np.percentile(level_array, 35))
-    threshold = max(settings.absolute_threshold_dbfs, noise_floor + settings.noise_margin_db)
-    active = level_array >= threshold
 
+    levels = np.asarray([item.rms_dbfs for item in features], dtype=np.float64)
+    centroids = np.asarray([item.spectral_centroid_hz for item in features], dtype=np.float64)
+    flatness = np.asarray([item.spectral_flatness for item in features], dtype=np.float64)
+    fluxes = np.asarray([item.spectral_flux for item in features], dtype=np.float64)
+
+    noise_floor = float(np.percentile(levels, 35))
+    energy_threshold = max(settings.absolute_threshold_dbfs, noise_floor + settings.noise_margin_db)
+    energy_candidate = levels >= energy_threshold
+
+    # Estimate spectral background from quieter frames, not from the loudest events.
+    quiet_limit = float(np.percentile(levels, 60))
+    quiet_mask = levels <= quiet_limit
+    baseline_centroid = float(np.median(centroids[quiet_mask]))
+    baseline_flatness = float(np.median(flatness[quiet_mask]))
+
+    flux_reference = float(np.percentile(fluxes, settings.spectral_flux_percentile))
+    flux_threshold = max(0.02, flux_reference * settings.spectral_flux_multiplier)
+    flux_candidate = fluxes >= flux_threshold
+    shape_candidate = (
+        (np.abs(centroids - baseline_centroid) >= settings.spectral_shape_min_centroid_delta_hz)
+        & (flatness <= settings.spectral_shape_max_flatness)
+        & (flatness < baseline_flatness * 0.8)
+    )
+    # Flux marks the onset inside a sustained shape-change proposal. A lone
+    # one-frame flux spike is too sensitive to clicks and quantization noise.
+    spectral_candidate = shape_candidate
+    active = energy_candidate | spectral_candidate
+
+    hop_size = max(1, round(sample_rate * settings.hop_ms / 1000.0))
+    frame_size = max(2, round(sample_rate * settings.frame_ms / 1000.0))
+    max_gap_frames = max(0, round(settings.merge_gap_seconds * sample_rate / hop_size))
     runs: list[tuple[int, int]] = []
     run_start: int | None = None
-    max_gap_frames = max(0, round(settings.merge_gap_seconds * sample_rate / hop_size))
     gap_count = 0
     for index, is_active in enumerate(active):
         if is_active:
@@ -142,8 +217,13 @@ def detect_audio_events(
         if end_index - start_index < minimum_frames:
             continue
         start_sample = starts[start_index]
-        end_sample = min(samples.size, starts[min(end_index - 1, len(starts) - 1)] + frame_size)
-        local_levels = level_array[start_index:end_index]
+        end_sample = min(samples.size, starts[end_index - 1] + frame_size)
+        local_levels = levels[start_index:end_index]
+        reasons: list[str] = []
+        if bool(np.any(energy_candidate[start_index:end_index])):
+            reasons.append("energy_above_adaptive_threshold")
+        if bool(np.any(shape_candidate[start_index:end_index])):
+            reasons.append("spectral_change")
         events.append(AudioEvent(
             event_id=f"event-{len(events) + 1:05d}",
             start_sample=start_sample,
@@ -152,6 +232,7 @@ def detect_audio_events(
             clip_end_sample=min(samples.size, end_sample + post_samples),
             peak_dbfs=float(np.max(local_levels)),
             median_dbfs=float(np.median(local_levels)),
+            proposal_reason="+".join(reasons),
         ))
     return events
 
@@ -224,23 +305,20 @@ def export_review_package(
             "proposal_reason": "random_background_sample",
         })
 
-    destination.mkdir(parents=True, exist_ok=True)
     manifest_path = destination / "review_manifest.json"
-    manifest_path.write_text(
-        json.dumps({
-            "schema_version": 1,
-            "source_wav": str(Path(wav_path).resolve()),
-            "sample_rate": sample_rate,
-            "source_duration_seconds": audio.size / sample_rate,
-            "event_count": len(events),
-            "background_count": len(candidates),
-            "events": manifest,
-            "labels": [
-                "cat_meow", "cat_purring", "cat_movement", "human_speech",
-                "human_whisper", "other_animal", "background_noise", "unknown",
-            ],
-            "note": "All labels are provisional until manually reviewed.",
-        }, indent=2, ensure_ascii=False),
-        encoding="utf-8",
-    )
+    manifest_path.write_text(json.dumps({
+        "schema_version": 2,
+        "detector_version": "environmental-v0.2",
+        "source_wav": str(Path(wav_path).resolve()),
+        "sample_rate": sample_rate,
+        "source_duration_seconds": audio.size / sample_rate,
+        "event_count": len(events),
+        "background_count": len(candidates),
+        "events": manifest,
+        "labels": [
+            "cat_meow", "cat_purring", "cat_movement", "human_speech",
+            "human_whisper", "other_animal", "background_noise", "unknown",
+        ],
+        "note": "RMS and spectral novelty proposals only; labels require manual review.",
+    }, indent=2, ensure_ascii=False), encoding="utf-8")
     return {"events": len(events), "background": len(candidates), "manifest": 1}
