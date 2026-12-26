@@ -83,8 +83,15 @@ def test_export_review_package_marks_all_proposals_for_manual_review(tmp_path) -
     assert result["events"] >= 1
     assert result["background"] == 2
     manifest = json.loads((output / "review_manifest.json").read_text(encoding="utf-8"))
-    assert manifest["schema_version"] == 2
-    assert manifest["detector_version"] == "environmental-v0.2"
+    assert manifest["schema_version"] == 3
+    assert manifest["detector_version"] == "environmental-v0.3"
+    assert len(manifest["source_sha256"]) == 64
+    event = next(item for item in manifest["events"] if item["event_id"].startswith("event-"))
+    assert event["review_status"] == "unreviewed"
+    assert event["source_session_id"] == manifest["source_session_id"]
+    assert "median_spectral_centroid_hz" in event
+    assert "median_spectral_flatness" in event
+    assert "peak_spectral_flux" in event
     assert all(item["review_required"] for item in manifest["events"])
 
 
@@ -99,3 +106,36 @@ def test_detector_rejects_invalid_audio() -> None:
     """Reject malformed or non-finite audio arrays."""
     with pytest.raises(ValueError, match="audio"):
         detect_audio_events(np.array([0.0, np.nan]), 16000)
+
+
+def test_overlapping_review_windows_are_merged() -> None:
+    """Merge nearby detections when their expanded review clips overlap."""
+    sample_rate = 16000
+    rng = np.random.default_rng(11)
+    audio = rng.normal(0.0, 0.00005, sample_rate * 5).astype(np.float32)
+    tone = 0.03 * np.sin(2 * np.pi * 440 * np.arange(2400) / sample_rate)
+    audio[sample_rate:sample_rate + 2400] += tone
+    audio[2 * sample_rate:2 * sample_rate + 2400] += tone
+    events = detect_audio_events(audio, sample_rate)
+    assert len(events) == 1
+    assert events[0].start_sample < sample_rate + 100
+    assert events[0].end_sample > 2 * sample_rate
+
+
+def test_export_manifest_keeps_source_timeline(tmp_path) -> None:
+    """Store source identity and sample-aligned timestamps for review clips."""
+    sample_rate = 16000
+    audio = np.zeros(sample_rate * 4, dtype=np.float32)
+    audio[sample_rate:sample_rate * 2] = 0.08
+    wav_path = tmp_path / "source.wav"
+    with wave.open(str(wav_path), "wb") as wav_file:
+        wav_file.setnchannels(1)
+        wav_file.setsampwidth(2)
+        wav_file.setframerate(sample_rate)
+        wav_file.writeframes((audio * 32767).astype("<i2").tobytes())
+    output = tmp_path / "review"
+    export_review_package(wav_path, output, EventDetectionConfig(random_background_clips=0))
+    manifest = json.loads((output / "review_manifest.json").read_text(encoding="utf-8"))
+    event = next(item for item in manifest["events"] if item["event_id"].startswith("event-"))
+    assert event["source_start_seconds"] == pytest.approx(event["start_sample"] / sample_rate)
+    assert event["source_end_seconds"] == pytest.approx(event["end_sample"] / sample_rate)

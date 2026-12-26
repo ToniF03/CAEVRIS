@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+import hashlib
 import json
 from pathlib import Path
 import wave
@@ -66,6 +67,9 @@ class AudioEvent:
     median_dbfs: float
     proposal_reason: str = "energy_above_adaptive_threshold"
     label: str = "unreviewed"
+    median_spectral_centroid_hz: float = 0.0
+    median_spectral_flatness: float = 0.0
+    peak_spectral_flux: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -140,6 +144,61 @@ def extract_frame_features(
         previous_normalized = normalized
 
     return features, starts
+
+
+def _merge_overlapping_events(events: list[AudioEvent]) -> list[AudioEvent]:
+    """Merge proposals whose expanded review clips overlap.
+
+    This avoids exporting multiple near-duplicate clips for detections that
+    belong to one continuous acoustic region.
+    """
+    if not events:
+        return []
+    ordered = sorted(events, key=lambda event: event.clip_start_sample)
+    merged: list[AudioEvent] = [ordered[0]]
+    for event in ordered[1:]:
+        previous = merged[-1]
+        if event.clip_start_sample <= previous.clip_end_sample:
+            reasons = sorted(set(previous.proposal_reason.split("+") + event.proposal_reason.split("+")))
+            merged[-1] = AudioEvent(
+                event_id=previous.event_id,
+                start_sample=min(previous.start_sample, event.start_sample),
+                end_sample=max(previous.end_sample, event.end_sample),
+                clip_start_sample=min(previous.clip_start_sample, event.clip_start_sample),
+                clip_end_sample=max(previous.clip_end_sample, event.clip_end_sample),
+                peak_dbfs=max(previous.peak_dbfs, event.peak_dbfs),
+                median_dbfs=float(np.mean([previous.median_dbfs, event.median_dbfs])),
+                proposal_reason="+".join(reason for reason in reasons if reason),
+                label="unreviewed",
+                median_spectral_centroid_hz=float(np.mean([
+                    previous.median_spectral_centroid_hz,
+                    event.median_spectral_centroid_hz,
+                ])),
+                median_spectral_flatness=float(np.mean([
+                    previous.median_spectral_flatness,
+                    event.median_spectral_flatness,
+                ])),
+                peak_spectral_flux=max(previous.peak_spectral_flux, event.peak_spectral_flux),
+            )
+        else:
+            merged.append(event)
+    return [
+        AudioEvent(
+            event_id=f"event-{index:05d}",
+            start_sample=event.start_sample,
+            end_sample=event.end_sample,
+            clip_start_sample=event.clip_start_sample,
+            clip_end_sample=event.clip_end_sample,
+            peak_dbfs=event.peak_dbfs,
+            median_dbfs=event.median_dbfs,
+            proposal_reason=event.proposal_reason,
+            label=event.label,
+            median_spectral_centroid_hz=event.median_spectral_centroid_hz,
+            median_spectral_flatness=event.median_spectral_flatness,
+            peak_spectral_flux=event.peak_spectral_flux,
+        )
+        for index, event in enumerate(merged, start=1)
+    ]
 
 
 def detect_audio_events(
@@ -233,8 +292,11 @@ def detect_audio_events(
             peak_dbfs=float(np.max(local_levels)),
             median_dbfs=float(np.median(local_levels)),
             proposal_reason="+".join(reasons),
+            median_spectral_centroid_hz=float(np.median(centroids[start_index:end_index])),
+            median_spectral_flatness=float(np.median(flatness[start_index:end_index])),
+            peak_spectral_flux=float(np.max(fluxes[start_index:end_index])),
         ))
-    return events
+    return _merge_overlapping_events(events)
 
 
 def export_review_package(
@@ -246,6 +308,9 @@ def export_review_package(
     settings = config or EventDetectionConfig()
     audio, sample_rate = read_pcm16_mono(wav_path)
     events = detect_audio_events(audio, sample_rate, settings)
+    source_path = Path(wav_path).resolve()
+    source_digest = hashlib.sha256(source_path.read_bytes()).hexdigest()
+    session_id = source_digest[:16]
     destination = Path(output_dir)
     event_dir = destination / "events"
     background_dir = destination / "background"
@@ -268,9 +333,13 @@ def export_review_package(
         write_clip(clip_path, clip)
         record = asdict(event)
         record.update({
-            "clip_path": str(clip_path.relative_to(destination)).replace("\\", "/"),
+            "clip_path": str(clip_path.relative_to(destination)).replace("\\\\", "/"),
             "sample_rate": sample_rate,
             "review_required": True,
+            "review_status": "unreviewed",
+            "source_session_id": session_id,
+            "source_start_seconds": event.start_sample / sample_rate,
+            "source_end_seconds": event.end_sample / sample_rate,
         })
         manifest.append(record)
 
@@ -302,16 +371,28 @@ def export_review_package(
             "clip_path": str(clip_path.relative_to(destination)).replace("\\", "/"),
             "sample_rate": sample_rate,
             "review_required": True,
+            "review_status": "unreviewed",
+            "source_session_id": session_id,
+            "source_start_seconds": start / sample_rate,
+            "source_end_seconds": (start + clip_samples) / sample_rate,
             "proposal_reason": "random_background_sample",
         })
 
     manifest_path = destination / "review_manifest.json"
     manifest_path.write_text(json.dumps({
-        "schema_version": 2,
-        "detector_version": "environmental-v0.2",
-        "source_wav": str(Path(wav_path).resolve()),
+        "schema_version": 3,
+        "detector_version": "environmental-v0.3",
+        "source_wav": str(source_path),
+        "source_filename": source_path.name,
+        "source_session_id": session_id,
+        "source_sha256": source_digest,
+        "source_sample_count": int(audio.size),
         "sample_rate": sample_rate,
         "source_duration_seconds": audio.size / sample_rate,
+        "detector_settings": asdict(settings),
+        "energy_noise_floor_dbfs": float(np.percentile(
+            [item.rms_dbfs for item in extract_frame_features(audio, sample_rate, settings)[0]], 35
+        )),
         "event_count": len(events),
         "background_count": len(candidates),
         "events": manifest,
@@ -319,6 +400,6 @@ def export_review_package(
             "cat_meow", "cat_purring", "cat_movement", "human_speech",
             "human_whisper", "other_animal", "background_noise", "unknown",
         ],
-        "note": "RMS and spectral novelty proposals only; labels require manual review.",
+        "note": "RMS and sustained spectral-shape proposals only; labels require manual review. Flux is recorded as a feature, not used alone to trigger events.",
     }, indent=2, ensure_ascii=False), encoding="utf-8")
     return {"events": len(events), "background": len(candidates), "manifest": 1}
