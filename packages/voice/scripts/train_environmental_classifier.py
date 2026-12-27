@@ -11,7 +11,7 @@ from caevris_voice.environmental.training import run_model_smoke_test, train_cla
 def main() -> int:
     """Parse training options and execute a smoke test or full training run."""
     parser = argparse.ArgumentParser(
-        description="Smoke-test or train the environmental sound classifier."
+        description="Smoke-test or train the six-class environmental sound classifier."
     )
     parser.add_argument("--manifest", help="Path to feature_manifest.json.")
     parser.add_argument(
@@ -19,8 +19,8 @@ def main() -> int:
         default="models/environmental",
         help="Directory for checkpoint and training report.",
     )
-    parser.add_argument("--epochs", type=int, default=20)
-    parser.add_argument("--batch-size", type=int, default=16)
+    parser.add_argument("--epochs", type=int, default=25)
+    parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--learning-rate", type=float, default=1e-3)
     parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
     parser.add_argument("--seed", type=int, default=42)
