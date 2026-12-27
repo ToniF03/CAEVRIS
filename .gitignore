@@ -51,3 +51,4 @@ recordings/**/*.*
 **/datasets/**/*.*
 **/*.onnx.json
 **/models/**/*.*
+**/*.zip
