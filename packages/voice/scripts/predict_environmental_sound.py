@@ -32,15 +32,25 @@ def main() -> int:
         help="Window step in seconds (default 1.0; model window is 2 seconds).",
     )
     parser.add_argument("--top-k", type=int, default=3)
+    parser.add_argument(
+        "--reject-threshold",
+        type=float,
+        help="Return label 'unknown' when a window's maximum softmax score is below this value.",
+    )
     parser.add_argument("--output", type=Path, help="Optional JSON output file.")
     args = parser.parse_args()
 
     classifier = EnvironmentalSoundClassifier(args.checkpoint, device=args.device)
-    predictions = classifier.predict_wav(args.wav, hop_seconds=args.hop_seconds)
+    predictions = classifier.predict_wav(
+        args.wav,
+        hop_seconds=args.hop_seconds,
+        reject_threshold=args.reject_threshold,
+    )
     result = summarize_predictions(predictions, top_k=args.top_k)
     result["input_wav"] = str(args.wav)
     result["checkpoint"] = str(args.checkpoint)
     result["device"] = classifier.device
+    result["reject_threshold"] = args.reject_threshold
 
     rendered = json.dumps(result, indent=2, ensure_ascii=False)
     if args.output:

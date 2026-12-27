@@ -80,25 +80,35 @@ class EnvironmentalSoundClassifier:
         self.std = std
         self.feature_config = LogMelConfig(n_mels=n_mels)
 
-    def predict_features(self, features: np.ndarray) -> dict[str, float]:
-        """Classify one unnormalized [198, 64] log-Mel feature matrix."""
+    def predict_feature_batch(self, features: np.ndarray) -> np.ndarray:
+        """Classify a batch of unnormalized [198, 64] log-Mel matrices."""
         import torch
 
         values = np.asarray(features, dtype=np.float32)
-        if values.shape != (198, self.feature_config.n_mels):
+        expected = (198, self.feature_config.n_mels)
+        if values.ndim != 3 or values.shape[1:] != expected:
             raise ValueError(
-                "Expected one feature matrix with shape "
-                f"(198, {self.feature_config.n_mels}), got {values.shape}."
+                f"Expected feature batch [batch, {expected[0]}, {expected[1]}], "
+                f"got {values.shape}."
             )
-        if not np.isfinite(values).all():
-            raise ValueError("Features must contain only finite values.")
+        if values.shape[0] == 0 or not np.isfinite(values).all():
+            raise ValueError("Feature batch must be non-empty and finite.")
 
-        normalized = (values[None, :, :] - self.mean) / self.std
+        normalized = (values - self.mean) / self.std
         tensor = torch.from_numpy(
             np.ascontiguousarray(normalized[:, None, :, :], dtype=np.float32)
         ).to(self.device)
         with torch.no_grad():
-            probabilities = torch.softmax(self.model(tensor), dim=1)[0].cpu().numpy()
+            probabilities = torch.softmax(self.model(tensor), dim=1).cpu().numpy()
+        return probabilities.astype(np.float32, copy=False)
+
+    def predict_features(self, features: np.ndarray) -> dict[str, float]:
+        """Classify one unnormalized [198, 64] log-Mel feature matrix."""
+        values = np.asarray(features, dtype=np.float32)
+        expected = (198, self.feature_config.n_mels)
+        if values.shape != expected:
+            raise ValueError(f"Expected one feature matrix with shape {expected}, got {values.shape}.")
+        probabilities = self.predict_feature_batch(values[None, :, :])[0]
         return {
             label: float(probabilities[index])
             for index, label in enumerate(self.labels)
@@ -110,8 +120,13 @@ class EnvironmentalSoundClassifier:
         sample_rate: int,
         *,
         hop_seconds: float = 1.0,
+        reject_threshold: float | None = None,
     ) -> list[WindowPrediction]:
-        """Classify an audio signal in two-second windows with configurable overlap."""
+        """Classify two-second windows and optionally reject low-confidence results."""
+        if reject_threshold is not None and (
+            not np.isfinite(reject_threshold) or not 0.0 <= reject_threshold <= 1.0
+        ):
+            raise ValueError("reject_threshold must be between 0 and 1.")
         from ..audio.resampling import resample_audio
 
         if not isinstance(sample_rate, int) or isinstance(sample_rate, bool) or sample_rate <= 0:
@@ -146,12 +161,15 @@ class EnvironmentalSoundClassifier:
             features = extract_log_mel(segment, self.feature_config)
             probabilities = self.predict_features(features)
             label = max(probabilities, key=probabilities.get)
+            confidence = probabilities[label]
+            if reject_threshold is not None and confidence < reject_threshold:
+                label = "unknown"
             predictions.append(
                 WindowPrediction(
                     start_seconds=start / target_rate,
                     end_seconds=end / target_rate,
                     label=label,
-                    confidence=probabilities[label],
+                    confidence=confidence,
                     probabilities=probabilities,
                 )
             )
@@ -162,8 +180,10 @@ class EnvironmentalSoundClassifier:
         wav_path: str | Path,
         *,
         hop_seconds: float = 1.0,
+        reject_threshold: float | None = None,
     ) -> list[WindowPrediction]:
         """Read a mono PCM16 WAV file and classify it in overlapping windows."""
+
         path = Path(wav_path)
         if not path.is_file():
             raise FileNotFoundError(f"Audio file not found: {path}")
@@ -177,7 +197,10 @@ class EnvironmentalSoundClassifier:
         audio = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
         if audio.size == 0:
             raise ValueError(f"WAV file contains no audio: {path}")
-        return self.predict_audio(audio, sample_rate, hop_seconds=hop_seconds)
+        return self.predict_audio(
+            audio, sample_rate, hop_seconds=hop_seconds,
+            reject_threshold=reject_threshold,
+        )
 
 
 def summarize_predictions(
@@ -199,6 +222,8 @@ def summarize_predictions(
     ranking = sorted(average.items(), key=lambda item: item[1], reverse=True)
     return {
         "window_count": len(predictions),
+        "unknown_window_count": sum(item.label == "unknown" for item in predictions),
+        "coverage": sum(item.label != "unknown" for item in predictions) / len(predictions),
         "duration_seconds": predictions[-1].end_seconds,
         "top_predictions": [
             {"label": label, "probability": probability}
