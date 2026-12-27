@@ -50,3 +50,4 @@ recordings/**/*.*
 **/recordings/**/*.*
 **/datasets/**/*.*
 **/*.onnx.json
+**/models/**/*.*
