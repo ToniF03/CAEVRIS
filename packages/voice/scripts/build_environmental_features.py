@@ -92,16 +92,16 @@ def progress(
 def main() -> int:
     """Parse manifest paths and build the log-Mel feature dataset."""
     parser = argparse.ArgumentParser(
-        description="Build log-Mel features from reviewed audio manifests."
+        description="Build log-Mel features from reviewed audio manifests, including mixed external and local sources."
     )
     parser.add_argument(
         "manifests",
         nargs="+",
-        help="One or more dataset_manifest.json or review_manifest.json files.",
+        help="One or more reviewed local or external dataset manifests.",
     )
     parser.add_argument(
         "--output",
-        default="datasets/environmental/processed/features-v01",
+        default="datasets/environmental/processed/features-v02",
         help="Output directory for .npy features and feature_manifest.json.",
     )
     parser.add_argument("--seed", type=int, default=42)

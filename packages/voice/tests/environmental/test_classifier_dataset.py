@@ -8,7 +8,7 @@ import pytest
 
 from caevris_voice.environmental.dataset import load_reviewed_records
 from caevris_voice.environmental.features import LogMelConfig, extract_log_mel
-from caevris_voice.environmental.build_dataset import _group_splits
+from caevris_voice.environmental.build_dataset import _group_splits, build_feature_dataset
 
 
 def _write_wav(path, audio, sample_rate=16000):
@@ -81,3 +81,89 @@ def test_group_splits_leave_small_dataset_unassigned():
     """A single pilot session must not be split into fake partitions."""
     mapping = _group_splits(["same-session"] * 10, seed=42)
     assert mapping == {"same-session": "unassigned"}
+
+
+def test_feature_builder_combines_external_and_local_splits(tmp_path):
+    """Preserve external splits while assigning local sessions independently."""
+    external_audio = tmp_path / "external.wav"
+    local_audio = tmp_path / "local.wav"
+    _write_wav(external_audio, np.zeros(32000, dtype=np.float32))
+    _write_wav(local_audio, np.zeros(32000, dtype=np.float32))
+
+    external_manifest = tmp_path / "external" / "manifest.json"
+    external_manifest.parent.mkdir()
+    external_manifest.write_text(json.dumps({
+        "schema_version": 2,
+        "source_dataset": "FSD50K",
+        "records": [
+            {
+                "record_id": f"external-{split}",
+                "label": "animal_sound",
+                "audio_path": str(external_audio),
+                "sample_rate": 16000,
+                "session_id": "FSD50K-dev",
+                "split_group": f"uploader-{split}",
+                "split": split,
+                "review_status": "confirmed_by_dataset",
+                "source_dataset": "FSD50K",
+                "license": "CC-BY",
+            }
+            for split in ("train", "validation", "test")
+        ],
+    }), encoding="utf-8")
+
+    local_manifest = tmp_path / "local" / "dataset_manifest.json"
+    local_manifest.parent.mkdir()
+    local_manifest.write_text(json.dumps({
+        "schema_version": 3,
+        "source_session_id": "local-session-a",
+        "sample_rate": 16000,
+        "events": [{
+            "event_id": "local-background",
+            "label": "background_noise",
+            "review_status": "confirmed_by_user",
+            "clip_path": str(local_audio),
+            "sample_rate": 16000,
+        }],
+    }), encoding="utf-8")
+
+    output = tmp_path / "features"
+    result = build_feature_dataset([external_manifest, local_manifest], output)
+    payload = json.loads((output / "feature_manifest.json").read_text(encoding="utf-8"))
+
+    assert result["records"] == 4
+    external = [item for item in payload["records"] if item["source_dataset"] == "FSD50K"]
+    local = [item for item in payload["records"] if item["label"] == "background_noise"]
+    assert {item["split"] for item in external} == {"train", "validation", "test"}
+    assert len(local) == 1
+    assert local[0]["split"] == "unassigned"
+    assert payload["split_counts"]["unassigned"] == 1
+
+
+def test_feature_builder_rejects_conflicting_explicit_group_splits(tmp_path):
+    """Reject one source group assigned to more than one explicit partition."""
+    from caevris_voice.environmental.build_dataset import _resolve_group_splits
+    from caevris_voice.environmental.dataset import AudioRecord
+
+    records = [
+        AudioRecord("a", "animal_sound", tmp_path / "a.wav", 16000, "s", "same", split="train"),
+        AudioRecord("b", "animal_sound", tmp_path / "b.wav", 16000, "s", "same", split="test"),
+    ]
+    with pytest.raises(ValueError, match="Split leakage"):
+        _resolve_group_splits(records, 42)
+
+
+def test_feature_builder_keeps_local_groups_whole():
+    """Local clips from the same session always receive the same split."""
+    from caevris_voice.environmental.build_dataset import _resolve_group_splits
+    from caevris_voice.environmental.dataset import AudioRecord
+    from pathlib import Path
+
+    records = [
+        AudioRecord(f"r-{group}", "background_noise", Path(f"{group}.wav"),
+                    16000, group, group)
+        for group in ("session-a", "session-a", "session-b", "session-c")
+    ]
+    splits = _resolve_group_splits(records, 42)
+    assert splits["session-a"] in {"train", "validation", "test"}
+    assert len(splits) == 3
