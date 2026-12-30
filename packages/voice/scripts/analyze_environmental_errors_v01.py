@@ -12,7 +12,12 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("feature_manifest")
     parser.add_argument("checkpoint")
-    parser.add_argument("--output", default="reports/environmental/error-analysis-v01")
+    parser.add_argument(
+        "--source-manifest",
+        default=None,
+        help="Original combined dataset manifest used to restore source_labels and source_subsource.",
+    )
+    parser.add_argument("--output", default="reports/environmental/error-analysis-v02")
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--device", default="auto")
     parser.add_argument("--num-workers", type=int, default=0)
@@ -21,6 +26,7 @@ def main() -> int:
         args.feature_manifest,
         args.checkpoint,
         args.output,
+        source_manifest=args.source_manifest,
         batch_size=args.batch_size,
         device_name=args.device,
         num_workers=args.num_workers,
