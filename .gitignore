@@ -52,3 +52,5 @@ recordings/**/*.*
 **/*.onnx.json
 **/models/**/*.*
 **/*.zip
+**/reports
+**/logs
