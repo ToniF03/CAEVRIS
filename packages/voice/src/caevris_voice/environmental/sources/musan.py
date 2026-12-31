@@ -120,11 +120,77 @@ def parse_musan_license_file(
     return parsed
 
 
+def parse_librivox_annotations(
+    annotation_path: str | Path,
+) -> tuple[dict[str, dict[str, str]], dict[str, int]]:
+    """Parse MUSAN LibriVox speaker and language annotations.
+
+    Each valid line contains an audio ID, a speaker gender marker and
+    a language identifier. Invalid lines and duplicate IDs are counted.
+    The first valid occurrence of a duplicate ID is retained.
+    """
+    path = Path(annotation_path)
+    annotations: dict[str, dict[str, str]] = {}
+    counts: Counter[str] = Counter()
+
+    if not path.is_file():
+        counts["annotation_file_missing"] += 1
+        return annotations, dict(counts)
+
+    for raw_line in path.read_text(
+        encoding="utf-8",
+        errors="replace",
+    ).splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+
+        parts = line.split()
+        if len(parts) != 3:
+            counts["annotation_invalid_lines"] += 1
+            continue
+
+        identifier, gender, language = parts
+        identifier = identifier.casefold()
+        gender = gender.casefold()
+        language = language.casefold()
+
+        if not re.fullmatch(r"speech-librivox-\d{4}", identifier):
+            counts["annotation_invalid_lines"] += 1
+            continue
+
+        if gender not in {"f", "m"}:
+            counts["annotation_invalid_lines"] += 1
+            continue
+
+        if not re.fullmatch(r"[a-z][a-z-]*", language):
+            counts["annotation_invalid_lines"] += 1
+            continue
+
+        if identifier in annotations:
+            counts["annotation_duplicate_ids"] += 1
+            continue
+
+        annotations[identifier] = {
+            "language": language,
+            "speaker_gender": gender,
+        }
+        counts["annotations_loaded"] += 1
+
+    return annotations, dict(counts)
+
+
 def _read_wav_metadata(path: Path) -> tuple[int, int, int]:
     """Validate a source WAV as uncompressed mono PCM16."""
     with wave.open(str(path), "rb") as audio:
-        if audio.getcomptype() != "NONE" or audio.getsampwidth() != 2 or audio.getnchannels() != 1:
-            raise ValueError("MUSAN importer currently accepts uncompressed mono PCM16 WAV only.")
+        if (
+            audio.getcomptype() != "NONE"
+            or audio.getsampwidth() != 2
+            or audio.getnchannels() != 1
+        ):
+            raise ValueError(
+                "MUSAN importer currently accepts uncompressed mono PCM16 WAV only."
+            )
         return audio.getframerate(), audio.getnframes(), audio.getnchannels()
 
 
@@ -141,21 +207,46 @@ def import_musan(
 
     counts: Counter[str] = Counter()
     staged: list[dict[str, Any]] = []
+
     for partition, label in MUSAN_LABELS.items():
         partition_dir = root / partition
         if not partition_dir.is_dir():
             counts["missing_partition"] += 1
             continue
-        for subsource_dir in sorted(path for path in partition_dir.iterdir() if path.is_dir()):
+
+        for subsource_dir in sorted(
+            path for path in partition_dir.iterdir() if path.is_dir()
+        ):
             license_path = subsource_dir / "LICENSE"
             if not license_path.is_file():
                 counts["missing_license_file"] += 1
                 continue
-            license_map = parse_musan_license_file(license_path, subsource=subsource_dir.name)
+
+            license_map = parse_musan_license_file(
+                license_path,
+                subsource=subsource_dir.name,
+            )
+
+            is_librivox = (
+                partition == "speech"
+                and subsource_dir.name.casefold() == "librivox"
+            )
+            librivox_annotations: dict[str, dict[str, str]] = {}
+
+            if is_librivox:
+                annotation_path = subsource_dir / "ANNOTATIONS"
+                librivox_annotations, annotation_counts = (
+                    parse_librivox_annotations(annotation_path)
+                )
+                counts.update(annotation_counts)
+
             default_info = license_map.get(DEFAULT_LICENSE_KEY)
 
             if subsource_dir.name.casefold() == "free-sound":
-                license_text = license_path.read_text(encoding="utf-8", errors="replace").casefold()
+                license_text = license_path.read_text(
+                    encoding="utf-8",
+                    errors="replace",
+                ).casefold()
                 if "all selected recordings were marked in the public domain" in license_text:
                     default_info = {
                         "license": "PUBLIC-DOMAIN",
@@ -168,6 +259,17 @@ def import_musan(
                 path for path in subsource_dir.rglob("*")
                 if path.is_file() and path.suffix.casefold() in AUDIO_SUFFIXES
             )
+
+            if is_librivox:
+                audio_ids = {path.stem.casefold() for path in audio_files}
+                annotation_ids = set(librivox_annotations)
+                counts["annotation_missing_for_audio"] += len(
+                    audio_ids - annotation_ids
+                )
+                counts["annotation_without_audio"] += len(
+                    annotation_ids - audio_ids
+                )
+
             for audio_path in progress_iter(
                 audio_files,
                 total=len(audio_files),
@@ -180,10 +282,12 @@ def import_musan(
                 if license_info is None:
                     counts["unknown_license_or_unmatched_id"] += 1
                     continue
+
                 license_name = license_info["license"]
                 if not license_is_allowed(license_name):
                     counts["excluded_license"] += 1
                     continue
+
                 try:
                     sample_rate, frame_count, channels = _read_wav_metadata(audio_path)
                 except (wave.Error, OSError, ValueError):
@@ -191,6 +295,7 @@ def import_musan(
                     continue
 
                 digest = sha256_file(audio_path)
+
                 # Lizenzgruppen können ganze Subsources umfassen.
                 # Sie sind deshalb nicht automatisch geeignete Splitgruppen.
                 license_group = license_info.get("source_group") or identifier
@@ -199,6 +304,20 @@ def import_musan(
                 # So können unabhängige Aufnahmen derselben Subsource
                 # auf unterschiedliche Splits verteilt werden.
                 group_id = f"MUSAN-{partition}-{subsource_dir.name}-{identifier}"
+
+                annotation = (
+                    librivox_annotations.get(identifier)
+                    if is_librivox
+                    else None
+                )
+                annotation_status = (
+                    "annotated"
+                    if annotation is not None
+                    else "missing"
+                    if is_librivox
+                    else "not_applicable"
+                )
+
                 staged.append({
                     "record_id": f"musan-{partition}-{subsource_dir.name}-{identifier}",
                     "label": label,
@@ -211,34 +330,73 @@ def import_musan(
                     "source_dataset_id": identifier,
                     "source_partition": partition,
                     "source_subsource": subsource_dir.name,
+                    "language": (
+                        annotation["language"]
+                        if annotation is not None
+                        else None
+                    ),
+                    "speaker_gender": (
+                        annotation["speaker_gender"]
+                        if annotation is not None
+                        else None
+                    ),
+                    "annotation_status": annotation_status,
+                    "annotation_source": (
+                        "MUSAN_ANNOTATIONS"
+                        if annotation is not None
+                        else None
+                    ),
                     "source_labels": [partition],
                     "license": license_name,
                     "attribution": license_info.get("attribution", ""),
-                    "license_source": license_info.get("license_source", str(license_path)),
+                    "license_source": license_info.get(
+                        "license_source",
+                        str(license_path),
+                    ),
                     "source_audio_sha256": digest,
                     "frame_count": frame_count,
                     "channels": channels,
                     "review_status": "confirmed_by_dataset",
                     "label_note": (
                         "MUSAN noise-pool label; not a fine-grained event annotation."
-                        if partition == "noise" else "MUSAN source partition label."
+                        if partition == "noise"
+                        else "MUSAN source partition label."
                     ),
                 })
                 counts["accepted_before_split"] += 1
 
-    split_map = assign_group_splits([record["split_group"] for record in staged], seed)
+    split_map = assign_group_splits(
+        [record["split_group"] for record in staged],
+        seed,
+    )
     for record in staged:
         record["split"] = split_map[record["split_group"]]
         counts["imported"] += 1
 
     report = build_import_report(staged, counts)
+
+    # Preserve LibriVox annotation statistics in the import report.
+    for key, value in counts.items():
+        if key.startswith("annotation_") or key == "annotations_loaded":
+            report[key] = int(value)
     payload = {
         "schema_version": 1,
         "source_dataset": "MUSAN",
         "source_url": "https://www.openslr.org/17/",
         "license_policy": {
-            "accepted": ["CC0", "PUBLIC-DOMAIN", "PUBLIC-DOMAIN-US", "CC-BY", "CC-BY-NC"],
-            "excluded": ["CC-BY-SA", "CC-BY-ND", "CC-Sampling+", "unknown"],
+            "accepted": [
+                "CC0",
+                "PUBLIC-DOMAIN",
+                "PUBLIC-DOMAIN-US",
+                "CC-BY",
+                "CC-BY-NC",
+            ],
+            "excluded": [
+                "CC-BY-SA",
+                "CC-BY-ND",
+                "CC-Sampling+",
+                "unknown",
+            ],
         },
         "class_map": MUSAN_LABELS,
         "split_policy": (
@@ -248,9 +406,13 @@ def import_musan(
         "counts": report,
         "records": staged,
     }
+
     destination = Path(output_manifest).resolve()
     destination.parent.mkdir(parents=True, exist_ok=True)
-    destination.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    destination.write_text(
+        json.dumps(payload, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
     return {"manifest": str(destination), **report}
 
 
@@ -259,5 +421,6 @@ __all__ = [
     "DEFAULT_KEY",
     "MUSAN_LABELS",
     "import_musan",
+    "parse_librivox_annotations",
     "parse_musan_license_file",
 ]
