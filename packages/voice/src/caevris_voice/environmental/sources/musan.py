@@ -191,11 +191,18 @@ def import_musan(
                     continue
 
                 digest = sha256_file(audio_path)
-                source_group = license_info.get("source_group") or identifier
-                group_id = f"MUSAN-{partition}-{subsource_dir.name}-{source_group}"
+                # Lizenzgruppen können ganze Subsources umfassen.
+                # Sie sind deshalb nicht automatisch geeignete Splitgruppen.
+                license_group = license_info.get("source_group") or identifier
+
+                # Jede MUSAN-Aufnahme erhält zunächst eine eigene Splitgruppe.
+                # So können unabhängige Aufnahmen derselben Subsource
+                # auf unterschiedliche Splits verteilt werden.
+                group_id = f"MUSAN-{partition}-{subsource_dir.name}-{identifier}"
                 staged.append({
                     "record_id": f"musan-{partition}-{subsource_dir.name}-{identifier}",
                     "label": label,
+                    "license_source_group": license_group,
                     "audio_path": str(audio_path),
                     "sample_rate": sample_rate,
                     "session_id": f"MUSAN-{partition}-{subsource_dir.name}",
