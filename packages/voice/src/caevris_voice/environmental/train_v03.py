@@ -17,6 +17,7 @@ from torch import nn
 from torch.utils.data import DataLoader, Dataset
 
 from .model_v03 import EnvironmentalCNN
+from .features_dataset import audit_features
 
 EXPECTED_SHAPE = (198, 64)
 VALID_SPLITS = {"train", "validation", "test"}
@@ -42,7 +43,21 @@ class LogMelDataset(Dataset):
         unknown = sorted({str(r.get("label")) for r in self.records} - set(self.classes))
         if unknown:
             raise ValueError(f"Unknown labels in {split}: {unknown}")
-        self.root = self.manifest_path.parent
+        manifest_root = self.manifest_path.parent
+        configured_base = payload.get("feature_path_base")
+        self.feature_path_base = (
+            Path(str(configured_base)).expanduser().resolve()
+            if configured_base else manifest_root
+        )
+        configured_feature_root = payload.get("feature_root")
+        self.feature_root = (
+            Path(str(configured_feature_root)).expanduser().resolve()
+            if configured_feature_root else self.feature_path_base
+        )
+        if not self.feature_path_base.is_dir():
+            raise ValueError(f"Configured feature_path_base is not a directory: {self.feature_path_base}")
+        if not self.feature_root.is_dir():
+            raise ValueError(f"Configured feature_root is not a directory: {self.feature_root}")
 
     def __len__(self) -> int:
         """Return the number of records in this split."""
@@ -51,7 +66,17 @@ class LogMelDataset(Dataset):
     def __getitem__(self, index: int) -> tuple[torch.Tensor, int]:
         """Load and validate one feature array and return its class index."""
         record = self.records[index]
-        feature_path = (self.root / str(record["feature_path"])).resolve()
+        candidate = Path(str(record["feature_path"])).expanduser()
+        feature_path = candidate.resolve() if candidate.is_absolute() else (
+            self.feature_path_base / candidate
+        ).resolve()
+        try:
+            feature_path.relative_to(self.feature_root)
+        except ValueError as exc:
+            raise ValueError(
+                f"{record['record_id']}: feature path escapes configured feature_root "
+                f"({self.feature_root})."
+            ) from exc
         if not feature_path.is_file():
             raise FileNotFoundError(f"Missing feature for {record['record_id']}: {feature_path}")
         array = np.load(feature_path, allow_pickle=False)
@@ -89,7 +114,9 @@ def calculate_class_weights(dataset: LogMelDataset, num_classes: int) -> torch.T
     weights = np.asarray(weights, dtype=np.float32)
     weights /= weights.mean()
     weights = np.clip(weights, 0.25, 4.0)
-    weights /= weights.mean()
+    # Do not renormalize after clipping: that could push values outside the
+    # intended [0.25, 4.0] interval again. CrossEntropyLoss(reduction="mean")
+    # already normalizes by the sum of target-class weights in each batch.
     return torch.tensor(weights, dtype=torch.float32)
 
 
@@ -183,6 +210,68 @@ def _write_json(path: Path, payload: dict[str, Any]) -> None:
     temporary.replace(path)
 
 
+def run_training_preflight(feature_manifest: str | Path) -> dict[str, Any]:
+    """Audit all feature files and validate class/split coverage before training."""
+    manifest_path = Path(feature_manifest).resolve()
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"Feature manifest not found: {manifest_path}")
+
+    audit = audit_features(manifest_path)
+    if audit.get("status") != "ok" or int(audit.get("error_count", -1)) != 0:
+        errors = audit.get("errors", [])
+        preview = "; ".join(
+            f"{item.get('record_id')}: {item.get('error')}" for item in errors[:8]
+        )
+        raise ValueError(
+            "Environmental feature preflight failed; training was not started. "
+            f"status={audit.get('status')!r}, errors={audit.get('error_count')!r}. "
+            f"First errors: {preview or 'No error details available.'}"
+        )
+
+    payload = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+    records = payload.get("records")
+    if not isinstance(records, list) or not records:
+        raise ValueError("Feature manifest must contain a non-empty records list.")
+
+    classes = sorted({str(record.get("label", "")).strip() for record in records})
+    if len(classes) != 8 or "" in classes:
+        raise ValueError(f"V0.3 expects exactly 8 non-empty classes, found {len(classes)}: {classes}")
+
+    split_counts = Counter(str(record.get("split", "")).strip() for record in records)
+    invalid_splits = sorted(set(split_counts) - VALID_SPLITS)
+    if invalid_splits:
+        raise ValueError(f"Invalid split names in feature manifest: {invalid_splits}")
+    missing_splits = sorted(split for split in VALID_SPLITS if split_counts[split] == 0)
+    if missing_splits:
+        raise ValueError(f"Feature manifest is missing required splits: {missing_splits}")
+
+    split_labels = {
+        split: {
+            str(record.get("label", "")).strip()
+            for record in records
+            if str(record.get("split", "")).strip() == split
+        }
+        for split in VALID_SPLITS
+    }
+    missing_classes = {
+        split: sorted(set(classes) - split_labels[split])
+        for split in VALID_SPLITS if set(classes) - split_labels[split]
+    }
+    if missing_classes:
+        raise ValueError(f"Classes missing from one or more splits: {missing_classes}")
+
+    return {
+        "status": "ok",
+        "records_checked": audit.get("records_checked"),
+        "valid_records": audit.get("valid_records"),
+        "split_counts": dict(sorted(split_counts.items())),
+        "class_labels": classes,
+        "leaking_group_count": audit.get("leaking_group_count", 0),
+        "leaking_audio_hash_count": audit.get("leaking_audio_hash_count", 0),
+        "audit_report": str(manifest_path.parent / "feature_audit.json"),
+    }
+
+
 def train_classifier(
     feature_manifest: str | Path,
     output_dir: str | Path,
@@ -201,16 +290,11 @@ def train_classifier(
     if epochs < 1 or batch_size < 1 or patience < 1 or num_workers < 0:
         raise ValueError("epochs, batch_size, and patience must be positive; num_workers non-negative.")
     manifest_path = Path(feature_manifest).resolve()
+    preflight_report = run_training_preflight(manifest_path)
     payload = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
-    records = payload.get("records")
-    if not isinstance(records, list) or not records:
-        raise ValueError("Feature manifest must contain records.")
-    classes = sorted({str(record["label"]) for record in records})
-    if len(classes) != 8:
-        raise ValueError(f"V0.3 expects exactly 8 classes, found {len(classes)}: {classes}")
+    records = payload["records"]
+    classes = list(preflight_report["class_labels"])
     split_counts = Counter(str(record["split"]) for record in records)
-    if any(split_counts[split] == 0 for split in VALID_SPLITS):
-        raise ValueError(f"One or more splits are empty: {dict(split_counts)}")
 
     set_reproducibility(seed)
     if device_name == "auto":
@@ -285,7 +369,6 @@ def train_classifier(
             "epoch_seconds": time.perf_counter() - epoch_started,
         }
         history.append(row)
-        _write_json(history_path, {"history": history, "best_epoch": best_epoch})
 
         checkpoint = {
             "model_state_dict": model.state_dict(),
@@ -309,6 +392,9 @@ def train_classifier(
             temporary_best.replace(checkpoint_path)
         else:
             epochs_without_improvement += 1
+
+        # Persist after checkpoint selection so best_epoch is current.
+        _write_json(history_path, {"history": history, "best_epoch": best_epoch})
 
         if hasattr(epoch_iterator, "set_postfix"):
             epoch_iterator.set_postfix(
@@ -362,6 +448,7 @@ def train_classifier(
             "optimizer": "AdamW",
         },
         "class_labels": classes,
+        "preflight": preflight_report,
         "split_counts": dict(sorted(split_counts.items())),
         "train_class_counts": dict(sorted(train_counts.items())),
         "class_weights": {

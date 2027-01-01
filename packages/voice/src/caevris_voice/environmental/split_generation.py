@@ -29,8 +29,18 @@ def _stable_number(seed: int, value: str) -> int:
 def _assign(records: list[dict[str, Any]], seed: int) -> dict[str, str]:
     """Assign each unique MUSAN source file to a split, stratified by class."""
     by_label: dict[str, list[str]] = defaultdict(list)
+    key_labels: dict[str, str] = {}
     for record in records:
-        by_label[str(record["label"])].append(_key(record))
+        label = str(record["label"])
+        key = _key(record)
+        previous_label = key_labels.get(key)
+        if previous_label is not None:
+            raise ValueError(
+                f"MUSAN source group {key!r} occurs more than once "
+                f"(labels: {previous_label!r}, {label!r})."
+            )
+        key_labels[key] = label
+        by_label[label].append(key)
     assignments: dict[str, str] = {}
     for label, keys in sorted(by_label.items()):
         if len(keys) != len(set(keys)):
@@ -48,6 +58,35 @@ def _assign(records: list[dict[str, Any]], seed: int) -> dict[str, str]:
             counts[selected] += 1
     return assignments
 
+
+
+def _refresh_manifest_metadata(payload: dict[str, Any]) -> None:
+    """Recompute aggregate manifest metadata from its current records."""
+    records = payload.get("records")
+    if not isinstance(records, list):
+        raise ValueError("Manifest has no records list.")
+
+    class_counts: Counter[str] = Counter()
+    split_counts: Counter[str] = Counter()
+    groups: set[str] = set()
+    for index, record in enumerate(records):
+        label = str(record.get("label") or "").strip()
+        split = str(record.get("split") or "").strip()
+        group = str(record.get("split_group") or "").strip()
+        if not label:
+            raise ValueError(f"Record at index {index} has no label.")
+        if split not in SPLITS:
+            raise ValueError(f"Record {record.get('record_id', index)!r} has invalid split {split!r}.")
+        if not group:
+            raise ValueError(f"Record {record.get('record_id', index)!r} has no split_group.")
+        class_counts[label] += 1
+        split_counts[split] += 1
+        groups.add(group)
+
+    payload["record_count"] = len(records)
+    payload["class_counts"] = dict(sorted(class_counts.items()))
+    payload["split_counts"] = dict(sorted(split_counts.items()))
+    payload["split_group_count"] = len(groups)
 
 def _read(path: str | Path) -> dict[str, Any]:
     """Read a UTF-8 JSON object."""
@@ -108,6 +147,29 @@ def create_split_generation(
     output = Path(output_dir)
     source_out = output / "dataset_manifest_v05.json"
     feature_out = output / "feature_manifest_v05.json"
+
+    # Refresh aggregate metadata after per-record split assignments have changed.
+    _refresh_manifest_metadata(new_source)
+    _refresh_manifest_metadata(new_features)
+
+    # Keep feature files in place; store their common containing directory as a trust boundary.
+    feature_manifest_parent = Path(feature_manifest_path).resolve().parent
+    resolved_feature_paths = [
+        (feature_manifest_parent / str(record.get("feature_path") or "")).resolve()
+        for record in new_features["records"]
+        if str(record.get("feature_path") or "").strip()
+    ]
+    if not resolved_feature_paths:
+        raise ValueError("Feature manifest contains no feature paths.")
+    import os
+    common_root = Path(os.path.commonpath([str(path) for path in resolved_feature_paths]))
+    if common_root.is_file():
+        common_root = common_root.parent
+    new_features["feature_root"] = str(common_root.resolve())
+    # Feature paths remain relative to the original V0.2 feature manifest directory.
+    new_features["feature_path_base"] = str(feature_manifest_parent.resolve())
+    new_features["source_manifest"] = str(source_out.resolve())
+
     _write(source_out, new_source)
     _write(feature_out, new_features)
 

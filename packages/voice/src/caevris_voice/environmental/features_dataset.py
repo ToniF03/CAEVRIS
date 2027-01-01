@@ -107,6 +107,7 @@ def build_features(
     failures: list[dict[str, str]] = []
     classes: Counter[str] = Counter()
     splits: Counter[str] = Counter()
+    used_feature_paths: dict[str, str] = {}
 
     try:
         from tqdm import tqdm
@@ -138,6 +139,14 @@ def build_features(
                 raise ValueError(f"Invalid Log-Mel output: shape={features.shape}.")
             safe_id = "".join(c if c.isalnum() or c in "-_." else "_" for c in record_id)
             relative_path = Path("features") / f"{safe_id}.npy"
+            relative_key = relative_path.as_posix().casefold()
+            previous_id = used_feature_paths.get(relative_key)
+            if previous_id is not None and previous_id != record_id:
+                raise ValueError(
+                    f"Feature path collision: {previous_id!r} and {record_id!r} "
+                    f"both map to {relative_key!r}."
+                )
+            used_feature_paths[relative_key] = record_id
             target = output_root / relative_path
             if target.exists() and not overwrite:
                 raise FileExistsError(f"{target} exists; use --overwrite or a fresh output directory.")
@@ -174,6 +183,9 @@ def build_features(
         "schema_version": 2,
         "dataset_name": "CAEVRIS Environmental Features V0.2",
         "source_manifest": str(source_path),
+        # Paths in records are relative to output_root; keep their resolution base explicit.
+        "feature_path_base": str(output_root),
+        "feature_root": str(feature_root.resolve()),
         "taxonomy": source.get("taxonomy", sorted(classes)),
         "feature_config": {
             "sample_rate": SAMPLE_RATE, "window_seconds": 2.0,
@@ -198,32 +210,88 @@ def build_features(
 
 
 def audit_features(feature_manifest_path: str | Path) -> dict[str, Any]:
-    """Check feature file integrity, dimensions, finite values, labels, and split isolation."""
+    """Audit feature integrity, manifest summaries, class coverage, and split isolation."""
     manifest_path = Path(feature_manifest_path).resolve()
     root = manifest_path.parent
     payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+    configured_feature_root = payload.get("feature_root")
+    feature_root = (
+        Path(str(configured_feature_root)).expanduser().resolve()
+        if configured_feature_root
+        else root
+    )
+    configured_path_base = payload.get("feature_path_base")
+    # Legacy manifests store paths relative to their original manifest directory.
+    # V0.5 manifests set feature_path_base explicitly because they are relocated.
+    feature_path_base = (
+        Path(str(configured_path_base)).expanduser().resolve()
+        if configured_path_base
+        else root
+    )
+    if not feature_root.is_dir():
+        raise ValueError(f"Configured feature_root is not a directory: {feature_root}")
+    if not feature_path_base.is_dir():
+        raise ValueError(f"Configured feature_path_base is not a directory: {feature_path_base}")
     records = payload.get("records")
     if not isinstance(records, list):
         raise ValueError("Feature manifest has no records list.")
+
     errors: list[dict[str, str]] = []
-    seen: set[str] = set()
+    seen_ids: set[str] = set()
+    seen_paths: dict[str, str] = {}
     group_splits: dict[str, set[str]] = defaultdict(set)
+    audio_hash_splits: dict[str, set[str]] = defaultdict(set)
     class_counts: Counter[str] = Counter()
     split_counts: Counter[str] = Counter()
-    split_class_counts: dict[str, Counter[str]] = {s: Counter() for s in VALID_SPLITS}
+    split_class_counts: dict[str, Counter[str]] = {split: Counter() for split in VALID_SPLITS}
     valid_record_count = 0
-    for index, record in enumerate(records):
+
+    try:
+        from tqdm import tqdm
+        iterator = tqdm(enumerate(records), total=len(records), desc="Auditing features", unit="feature")
+    except ImportError:
+        iterator = enumerate(records)
+
+    for index, record in iterator:
         record_id = str(record.get("record_id", f"index-{index}"))
         try:
-            if record_id in seen:
+            if not record_id.strip():
+                raise ValueError("Empty record_id.")
+            if record_id in seen_ids:
                 raise ValueError("Duplicate record_id.")
-            seen.add(record_id)
-            label, split = str(record["label"]), str(record["split"])
+            seen_ids.add(record_id)
+
+            label = str(record.get("label") or "").strip()
+            split = str(record.get("split") or "").strip()
+            group = str(record.get("split_group") or "").strip()
+            if not label:
+                raise ValueError("Missing label.")
             if split not in VALID_SPLITS:
                 raise ValueError(f"Invalid split {split!r}.")
-            path = (root / str(record["feature_path"])).resolve()
-            if root not in path.parents:
-                raise ValueError("Feature path escapes dataset root.")
+            if not group:
+                raise ValueError("Missing split_group; refusing to assume record-level isolation.")
+
+            feature_value = str(record.get("feature_path") or "").strip()
+            if not feature_value:
+                raise ValueError("Missing feature_path.")
+            candidate = Path(feature_value).expanduser()
+            path = (
+                candidate.resolve()
+                if candidate.is_absolute()
+                else (feature_path_base / candidate).resolve()
+            )
+            try:
+                path.relative_to(feature_root)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Feature path escapes configured feature_root ({feature_root})."
+                ) from exc
+            path_key = path.as_posix().casefold()
+            previous_id = seen_paths.get(path_key)
+            if previous_id is not None:
+                raise ValueError(f"Duplicate feature_path also used by record {previous_id!r}.")
+            seen_paths[path_key] = record_id
+
             if not path.is_file():
                 raise FileNotFoundError(path)
             if sha256_file(path) != record.get("feature_sha256"):
@@ -233,39 +301,74 @@ def audit_features(feature_manifest_path: str | Path) -> dict[str, Any]:
                 raise ValueError(f"Unexpected feature array {array.shape}/{array.dtype}.")
             if not np.all(np.isfinite(array)):
                 raise ValueError("Feature array contains non-finite values.")
-            group = str(record.get("split_group") or record_id)
+
             group_splits[group].add(split)
+            source_audio_hash = str(record.get("source_audio_sha256") or "").strip().lower()
+            if source_audio_hash:
+                audio_hash_splits[source_audio_hash].add(split)
             class_counts[label] += 1
             split_counts[split] += 1
             split_class_counts[split][label] += 1
             valid_record_count += 1
         except Exception as exc:
             errors.append({"record_id": record_id, "error": f"{type(exc).__name__}: {exc}"})
+
     leakage = {group: sorted(values) for group, values in group_splits.items() if len(values) > 1}
     if leakage:
         errors.append({"record_id": "__split_leakage__", "error": f"{len(leakage)} groups cross splits."})
+    audio_leakage = {digest: sorted(values) for digest, values in audio_hash_splits.items() if len(values) > 1}
+    if audio_leakage:
+        errors.append({"record_id": "__audio_hash_leakage__", "error": f"{len(audio_leakage)} source audio hashes occur across splits."})
+
     expected = set(payload.get("taxonomy") or class_counts)
     missing = {split: sorted(expected - set(counts)) for split, counts in split_class_counts.items()}
-    if int(payload.get("failed_count", 0)) > 0:
-        errors.append({
-            "record_id": "__feature_build_failures__",
-            "error": f'{payload["failed_count"]} source records failed feature extraction.',
-        })
     for split, absent in missing.items():
         if absent:
             errors.append({
                 "record_id": f"__missing_classes_{split}__",
                 "error": f"Classes missing from {split}: {', '.join(absent)}",
             })
-    report = {
-        "schema_version": 1, "feature_manifest": str(manifest_path),
-        "records_checked": len(records), "valid_records": valid_record_count,
-        "error_count": len(errors), "class_counts": dict(sorted(class_counts.items())),
+
+    if int(payload.get("failed_count", 0)) != 0:
+        errors.append({
+            "record_id": "__feature_build_failures__",
+            "error": f'{payload["failed_count"]} source records failed feature extraction.',
+        })
+
+    # Aggregate fields are checked against the actual record list, not trusted as source of truth.
+    expected_summaries = {
+        "record_count": len(records),
+        "class_counts": dict(sorted(class_counts.items())),
         "split_counts": dict(sorted(split_counts.items())),
-        "split_class_counts": {s: dict(sorted(c.items())) for s, c in split_class_counts.items()},
-        "missing_classes_by_split": missing, "split_group_count": len(group_splits),
-        "leaking_group_count": len(leakage), "errors": errors[:500],
+    }
+    for field, actual in expected_summaries.items():
+        stored = payload.get(field)
+        if stored != actual:
+            errors.append({
+                "record_id": f"__manifest_{field}__",
+                "error": f"Stored {field} does not match records (stored={stored!r}, actual={actual!r}).",
+            })
+
+    report = {
+        "schema_version": 2,
+        "feature_manifest": str(manifest_path),
+        "feature_root": str(feature_root),
+        "feature_path_base": str(feature_path_base),
+        "records_checked": len(records),
+        "valid_records": valid_record_count,
+        "error_count": len(errors),
+        "class_counts": dict(sorted(class_counts.items())),
+        "split_counts": dict(sorted(split_counts.items())),
+        "split_class_counts": {split: dict(sorted(counts.items())) for split, counts in split_class_counts.items()},
+        "missing_classes_by_split": missing,
+        "split_group_count": len(group_splits),
+        "leaking_group_count": len(leakage),
+        "leaking_audio_hash_count": len(audio_leakage),
+        "unique_feature_paths": len(seen_paths),
+        "errors": errors[:500],
         "status": "ok" if not errors else "failed",
     }
-    (root / "feature_audit.json").write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+    (root / "feature_audit.json").write_text(
+        json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8"
+    )
     return report

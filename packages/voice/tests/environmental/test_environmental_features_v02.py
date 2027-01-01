@@ -1,13 +1,20 @@
 """Tests for V0.2 environmental Log-Mel feature extraction and auditing."""
 from __future__ import annotations
+
 import hashlib
 import json
 import wave
 from pathlib import Path
+
 import numpy as np
 import pytest
+
 from caevris_voice.environmental.features_dataset import (
-    FEATURE_SHAPE, center_window, load_pcm_wav, build_features, audit_features,
+    FEATURE_SHAPE,
+    audit_features,
+    build_features,
+    center_window,
+    load_pcm_wav,
 )
 
 
@@ -55,33 +62,57 @@ def test_load_pcm_wav_decodes_float_mono(tmp_path):
 
 
 def test_build_and_audit_small_feature_dataset(tmp_path):
-    """Build features and validate their shape, hashes, and metadata."""
-    source_audio = tmp_path / "source.wav"
-    samples = np.sin(np.arange(32000) * 2 * np.pi * 330 / 16000)
-    digest = write_wav(source_audio, samples)
+    """Build features and validate their shape, hashes, and metadata.
+
+    Each split gets a distinct source recording so the fixture does not
+    introduce source-audio hash leakage between train, validation, and test.
+    """
     source_manifest = tmp_path / "dataset_manifest.json"
-    source_manifest.write_text(json.dumps({
-        "taxonomy": ["animal_sound"],
-        "records": [
-            {
-                "record_id": f"sample-{split}",
-                "label": "animal_sound",
-                "split": split,
-                "split_group": f"group-{split}",
-                "source_dataset": "TEST",
-                "source_audio_sha256": digest,
-                "audio_path": str(source_audio),
-                "license": "CC0",
-            }
-            for split in ("train", "validation", "test")
-        ],
-    }), encoding="utf-8")
+
+    frequencies = {
+        "train": 330,
+        "validation": 440,
+        "test": 550,
+    }
+    records = []
+
+    for split, frequency in frequencies.items():
+        source_audio = tmp_path / f"source_{split}.wav"
+        samples = np.sin(
+            np.arange(32000) * 2 * np.pi * frequency / 16000
+        )
+        digest = write_wav(source_audio, samples)
+
+        records.append({
+            "record_id": f"sample-{split}",
+            "label": "animal_sound",
+            "split": split,
+            "split_group": f"group-{split}",
+            "source_dataset": "TEST",
+            "source_audio_sha256": digest,
+            "audio_path": str(source_audio),
+            "license": "CC0",
+        })
+
+    source_manifest.write_text(
+        json.dumps({
+            "taxonomy": ["animal_sound"],
+            "records": records,
+        }),
+        encoding="utf-8",
+    )
+
     result = build_features(source_manifest, tmp_path / "features")
     assert result["features_written"] == 3 and result["failed"] == 0
+
     manifest = tmp_path / "features" / "feature_manifest.json"
     data = json.loads(manifest.read_text(encoding="utf-8"))
-    feature = np.load(tmp_path / "features" / data["records"][0]["feature_path"], allow_pickle=False)
+    feature = np.load(
+        tmp_path / "features" / data["records"][0]["feature_path"],
+        allow_pickle=False,
+    )
     assert feature.shape == FEATURE_SHAPE and feature.dtype == np.float32
+
     report = audit_features(manifest)
     assert report["status"] == "ok" and report["valid_records"] == 3
 
